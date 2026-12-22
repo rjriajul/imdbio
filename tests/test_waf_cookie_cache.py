@@ -81,6 +81,14 @@ def test_load_returns_none_when_no_file(monkeypatch, tmp_path):
     assert services._waf_cookies is None
 
 
+@pytest.mark.parametrize("content", ['"abc"', "123", '["a"]', '{"aws-waf-token": 5}'])
+def test_load_ignores_a_file_without_a_usable_token(monkeypatch, tmp_path, content):
+    cookie_file = tmp_path / "waf_cookies.json"
+    cookie_file.write_text(content, encoding="utf-8")
+    _reset_cookie_state(monkeypatch, cookie_file)
+    assert services._load_waf_cookies() is None
+
+
 # ── _save_waf_cookies ─────────────────────────────────────────────────────────
 
 

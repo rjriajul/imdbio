@@ -27,7 +27,10 @@ def _validate_proxy(proxy_url: str) -> str:
             "'http://user:pass@host:port'."
         )
     proxy_url = proxy_url.strip()
-    parsed = urlparse(proxy_url)
+    try:
+        parsed = urlparse(proxy_url)
+    except ValueError:
+        raise ValueError("Proxy URL is malformed.") from None
 
     scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_SCHEMES:
@@ -36,9 +39,15 @@ def _validate_proxy(proxy_url: str) -> str:
             f"Use one of: {', '.join(sorted(_ALLOWED_SCHEMES))}."
         )
     if not parsed.hostname:
-        raise ValueError(f"Proxy URL {proxy_url!r} is missing a host.")
-    if parsed.port is None:
-        raise ValueError(f"Proxy URL {proxy_url!r} is missing a port.")
+        raise ValueError("Proxy URL is missing a host.")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Proxy URL has an invalid port.") from None
+    if port is None:
+        raise ValueError("Proxy URL is missing a port.")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("Percent-encode '/', '?' and '#' in the proxy password.")
 
     return proxy_url
 
@@ -60,7 +69,8 @@ def set_proxy(proxy_url: Optional[str]) -> None:
         logger.debug("Proxy disabled")
         return
     _proxy = _validate_proxy(proxy_url)
-    logger.debug("Proxy set to %s", _proxy)
+    parsed = urlparse(_proxy)
+    logger.debug("Proxy set to %s://%s:%s", parsed.scheme, parsed.hostname, parsed.port)
 
 
 def get_proxy() -> Optional[str]:

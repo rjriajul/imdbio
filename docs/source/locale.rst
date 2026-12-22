@@ -20,6 +20,7 @@ Set a default locale so you don't have to pass it every time:
 
 .. code-block:: python
 
+    from imdbio import get_movie, get_name
     from imdbio.locale import set_locale
 
     set_locale("it")  # All subsequent requests use Italian

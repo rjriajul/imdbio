@@ -2,17 +2,78 @@
 # Copyright (c) 2025 Tiago Veronesi
 # Modifications Copyright (c) 2025 Riajul
 
+from enum import Enum
 from typing import Optional, List, Dict, Tuple, Union
 from pydantic import BaseModel, Field, field_validator
 import logging
 
-from .transformers import _release_date
+from .transformers import _minutes, _release_date
 
 EPISODE_IDENTIFIERS = ("tvEpisode", "podcastEpisode")
 
 SERIES_IDENTIFIERS = ("tvSeries", "tvMiniSeries", "podcastSeries")
 
 logger = logging.getLogger(__name__)
+
+
+class CreditRole(str, Enum):
+    """Credit categories accepted by the ``roles`` filter of ``get_filmography``."""
+
+    ACTOR = "actor"
+    ACTRESS = "actress"
+    ANIMATION_DEPARTMENT = "animation_department"
+    ARCHIVE_FOOTAGE = "archive_footage"
+    ARCHIVE_SOUND = "archive_sound"
+    ART_DEPARTMENT = "art_department"
+    ART_DIRECTOR = "art_director"
+    ASSISTANT_DIRECTOR = "assistant_director"
+    CAMERA_DEPARTMENT = "camera_department"
+    CASTING_DEPARTMENT = "casting_department"
+    CASTING_DIRECTOR = "casting_director"
+    CINEMATOGRAPHER = "cinematographer"
+    COMPOSER = "composer"
+    COSTUME_DEPARTMENT = "costume_department"
+    COSTUME_DESIGNER = "costume_designer"
+    DIRECTOR = "director"
+    EDITOR = "editor"
+    EDITORIAL_DEPARTMENT = "editorial_department"
+    EXECUTIVE = "executive"
+    LOCATION_MANAGEMENT = "location_management"
+    MAKE_UP_DEPARTMENT = "make_up_department"
+    MISCELLANEOUS = "miscellaneous"
+    MUSIC_DEPARTMENT = "music_department"
+    PRODUCER = "producer"
+    PRODUCTION_DEPARTMENT = "production_department"
+    PRODUCTION_DESIGNER = "production_designer"
+    PRODUCTION_MANAGER = "production_manager"
+    PUBLICIST = "publicist"
+    SCRIPT_DEPARTMENT = "script_department"
+    SELF = "self"
+    SET_DECORATOR = "set_decorator"
+    SOUND_DEPARTMENT = "sound_department"
+    SOUNDTRACK = "soundtrack"
+    SPECIAL_EFFECTS = "special_effects"
+    STUNT_COORDINATOR = "stunt_coordinator"
+    STUNTS = "stunts"
+    TALENT_AGENT = "talent_agent"
+    THANKS = "thanks"
+    TRANSPORTATION_DEPARTMENT = "transportation_department"
+    VISUAL_EFFECTS = "visual_effects"
+    WRITER = "writer"
+
+
+DEFAULT_ROLES = tuple(
+    role
+    for role in CreditRole
+    if role
+    not in (
+        CreditRole.ARCHIVE_FOOTAGE,
+        CreditRole.MISCELLANEOUS,
+        CreditRole.PRODUCTION_DEPARTMENT,
+        CreditRole.SELF,
+        CreditRole.THANKS,
+    )
+)
 
 
 class Person(BaseModel):
@@ -30,90 +91,57 @@ class Person(BaseModel):
     job: Optional[str] = None
 
     @classmethod
-    def from_directors(cls, data: dict):
-        if isinstance(data, dict) and "node" in data:
-            data = data["node"]
+    def _build(cls, imdbId: str, name: str, job: str, **extra):
+        short_id = imdbId.replace("nm", "")
         return cls(
-            name=data["name"]["nameText"]["text"],
-            imdb_id=data["name"]["id"].replace("nm", ""),
-            id=data["name"]["id"].replace("nm", ""),
-            imdbId=data["name"]["id"],
-            url=f"https://www.imdb.com/name/{data['name']['id']}",
-            job="Director",
+            id=short_id,
+            imdb_id=short_id,
+            imdbId=imdbId,
+            name=name,
+            url=f"https://www.imdb.com/name/{imdbId}",
+            job=job,
+            **extra,
         )
+
+    @classmethod
+    def from_name(cls, name: dict, job: str = ""):
+        return cls._build(name["id"], (name.get("nameText") or {}).get("text") or "", job)
+
+    @classmethod
+    def _from_credit(cls, data: dict, job: str):
+        return cls.from_name(data["name"], job)
+
+    @classmethod
+    def from_directors(cls, data: dict):
+        return cls._from_credit(data.get("node", data), "Director")
 
     @classmethod
     def from_creators(cls, data: dict):
-        return cls(
-            name=data["name"]["nameText"]["text"],
-            imdb_id=data["name"]["id"].replace("nm", ""),
-            id=data["name"]["id"].replace("nm", ""),
-            imdbId=data["name"]["id"],
-            url=f"https://www.imdb.com/name/{data['name']['id']}",
-            job="Creator",
-        )
+        return cls._from_credit(data, "Creator")
 
     @classmethod
     def from_cast(cls, data: dict):
-        return cls(
-            name=data["name"]["nameText"]["text"],
-            imdb_id=data["name"]["id"].replace("nm", ""),
-            id=data["name"]["id"].replace("nm", ""),
-            imdbId=data["name"]["id"],
-            url=f"https://www.imdb.com/name/{data['name']['id']}",
-            job="Cast",
-        )
+        return cls._from_credit(data, "Cast")
 
     @classmethod
     def from_search(cls, data: dict):
-        professions = data.get("professions", [])
-        prof = ",".join(
-            [
-                p.get("profession", {}).get("text", "")
-                for p in professions
-                if p.get("profession", {}).get("text")
-            ]
-        )
-
-        return cls(
-            name=data["nameText"]["text"],
-            imdb_id=data["id"].replace("nm", ""),
-            id=data["id"].replace("nm", ""),  # id without 'nm' prefix, e.g. '0000126'
-            imdbId=data["id"],
-            url=f"https://www.imdb.com/name/{data['id']}",
-            job=prof,
+        professions = [
+            (p.get("profession") or {}).get("text")
+            for p in data.get("professions") or []
+        ]
+        return cls._build(
+            data["id"], data["nameText"]["text"], ",".join(filter(None, professions))
         )
 
     @classmethod
-    def from_category(cls, data: dict):
-        return cls(
-            name=data["rowTitle"],
-            imdb_id=data["id"].replace("nm", ""),
-            id=data["id"].replace("nm", ""),  # id without 'nm' prefix, e.g. '0000126'
-            imdbId=data["id"],  # same as id without 'nm' prefix
-            url=f"https://www.imdb.com/name/{data['id']}",
-            job=str(data.get("jobTitle", "")),
-        )
+    def from_category(cls, data: dict, job: str = ""):
+        return cls._build(data["id"], data["rowTitle"], job)
 
     def __str__(self):
         return f"{self.name} ({self.job})"
 
     def __repr__(self):
         return f"{self.__class__.__name__}({self.name} - {self.job})"
-
-
-class TitleMediaItem(BaseModel):
-    id: str
-    url: str
-    caption: Optional[str] = None
-    width: Optional[int] = None
-    height: Optional[int] = None
-    type: Optional[str] = None
-
-
-class TitleMediaGallery(BaseModel):
-    total: int = 0
-    items: List[TitleMediaItem] = Field(default_factory=list)
 
 
 class SeriesMixin:
@@ -184,17 +212,13 @@ class CastMember(Person):
 
     @classmethod
     def from_cast(cls, data: dict):
-        return cls(
-            name=data["rowTitle"],
-            imdb_id=data["id"].replace("nm", ""),
-            id=data["id"].replace("nm", ""),  # id without 'nm' prefix, e.g. '0000126'
-            imdbId=data["id"],  #  with 'nm' prefix e.g. 'nm0000126'
-            url=f"https://www.imdb.com/name/{data['id']}",
-            job="Cast",
-            characters=data.get("characters", []),
-            picture_url=data.get("imageProps", {})
-            .get("imageModel", {})
-            .get("url", None),
+        image = (data.get("imageProps") or {}).get("imageModel") or {}
+        return cls._build(
+            data["id"],
+            data["rowTitle"],
+            "Cast",
+            characters=data.get("characters") or [],
+            picture_url=image.get("url"),
             attributes=data.get("attributes", ""),
         )
 
@@ -279,6 +303,7 @@ class MovieDetail(SeriesMixin, BaseModel):
     country_codes: List[str] = Field(default_factory=list)
     countries: List[str] = Field(default_factory=list)
     rating: Optional[float] = None
+    top_rank: Optional[int] = None
     metacritic_rating: Optional[int] = None
     votes: Optional[int] = None
     awards: Optional[AwardInfo] = None
@@ -348,60 +373,35 @@ class MovieBriefInfo(SeriesMixin, BaseModel):
     imdb_id: str
     imdbId: str
     title: str
-    title_localized: str
+    title_localized: Optional[str] = None
     cover_url: Optional[str] = None
     url: Optional[str] = None
     year: Optional[int] = None
     kind: Optional[str] = None  # e.g. 'movie', 'tvSeries', 'tvSeriesEpisode' ...
     rating: Optional[float] = None  # e.g. 8.7
+    duration: Optional[int] = None
+    characters: List[str] = Field(default_factory=list)
 
     @classmethod
-    def from_movie_search(cls, data: dict):
-        # safely extract nested structures (preserve original behavior of returning None when missing)
-        release = data.get("releaseYear")
-        year = release.get("year") if isinstance(release, dict) else None
-
-        primary = data.get("primaryImage")
-        cover_url = primary.get("url") if isinstance(primary, dict) else None
-
-        imdb_full = data["id"]
-        imdb_num = str(imdb_full.replace("tt", ""))
+    def from_title(cls, data: dict, characters=()):
+        imdbId = data["id"]
+        short_id = imdbId.replace("tt", "")
+        localized = (data.get("titleText") or {}).get("text")
+        original = (data.get("originalTitleText") or {}).get("text")
 
         return cls(
-            imdbId=imdb_full,
-            imdb_id=imdb_num,
-            id=imdb_num,
-            title_localized=data["titleText"]["text"],
-            title=data["originalTitleText"]["text"],
-            cover_url=cover_url,
-            url=f"https://www.imdb.com/title/{imdb_full}/",
-            year=year,
-            kind=data.get("titleType", {}).get("id"),
-            rating=data.get("ratingsSummary", {}).get("aggregateRating"),
-        )
-
-    @classmethod
-    def from_filmography(cls, data: dict):
-        year = data.get("releaseYear", {})
-        if isinstance(year, dict):
-            year = year.get("year", None)
-        _cover = data.get("primaryImage", {})
-        if _cover:
-            cover_url = _cover.get("url", None)
-        else:
-            cover_url = None
-
-        return cls(
-            id=str(data["id"].replace("tt", "")),
-            imdb_id=str(data["id"].replace("tt", "")),
-            imdbId=data["id"],
-            title=data.get("titleText", {}).get("text", ""),
-            title_localized=data.get("originalTitleText", {}).get("text", ""),
-            cover_url=cover_url,
-            url=f"https://www.imdb.com/title/{data['id']}/",
-            year=year,
-            kind=data.get("titleType", {}).get("id", None),
-            rating=data.get("ratingsSummary", {}).get("aggregateRating", None),
+            id=short_id,
+            imdb_id=short_id,
+            imdbId=imdbId,
+            title=original or localized or "",
+            title_localized=localized,
+            cover_url=(data.get("primaryImage") or {}).get("url"),
+            url=f"https://www.imdb.com/title/{imdbId}/",
+            year=(data.get("releaseYear") or {}).get("year"),
+            kind=(data.get("titleType") or {}).get("id"),
+            rating=(data.get("ratingsSummary") or {}).get("aggregateRating"),
+            duration=_minutes((data.get("runtime") or {}).get("seconds")),
+            characters=list(characters),
         )
 
     def __str__(self):
@@ -409,6 +409,116 @@ class MovieBriefInfo(SeriesMixin, BaseModel):
 
     def __repr__(self):
         return f"{self.__class__.__name__}({self.title} - {self.year} - {self.imdbId} - {self.kind})"
+
+
+class TitleMediaItem(BaseModel):
+    id: str
+    url: str
+    caption: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    type: Optional[str] = None
+    copyright: Optional[str] = None
+    names: List[Person] = Field(default_factory=list)
+    titles: List[MovieBriefInfo] = Field(default_factory=list)
+
+
+class TitleMediaGallery(BaseModel):
+    total: int = 0
+    items: List[TitleMediaItem] = Field(default_factory=list)
+
+
+class Award(BaseModel):
+    """One award win or nomination of a title or a person."""
+
+    event: str = ""
+    year: Optional[int] = None
+    award: str = ""
+    category: Optional[str] = None
+    is_winner: bool = False
+    nominees: List[Person] = Field(default_factory=list)
+    titles: List[MovieBriefInfo] = Field(default_factory=list)
+    notes: Optional[str] = None
+
+    @classmethod
+    def from_node(cls, node: dict) -> "Award":
+        award = node.get("award") or {}
+        entities = node.get("awardedEntities") or {}
+        result = "Winner" if node.get("isWinner") else "Nominee"
+        nominees = [
+            Person.from_name(name, result) for name in entities.get("names") or []
+        ] or [
+            Person.from_name(
+                item["name"],
+                ((item.get("note") or {}).get("plainText") or result).strip("()"),
+            )
+            for item in entities.get("secondaryAwardNames") or []
+        ]
+        titles = entities.get("titles") or [
+            item["title"] for item in entities.get("secondaryAwardTitles") or []
+        ]
+        return cls(
+            event=(award.get("event") or {}).get("text") or "",
+            year=(award.get("eventEdition") or {}).get("year"),
+            award=award.get("text") or "",
+            category=(node.get("category") or {}).get("text"),
+            is_winner=bool(node.get("isWinner")),
+            nominees=nominees,
+            titles=[MovieBriefInfo.from_title(title) for title in titles],
+            notes=(node.get("notes") or {}).get("plainText"),
+        )
+
+    def __str__(self):
+        result = "Winner" if self.is_winner else "Nominee"
+        category = f" ({self.category})" if self.category else ""
+        return f"{self.event} {self.year or ''} - {self.award}{category}: {result}"
+
+
+class QuoteLine(BaseModel):
+    text: Optional[str] = None
+    stage_direction: Optional[str] = None
+    characters: List[str] = Field(default_factory=list)
+    actors: List[Person] = Field(default_factory=list)
+
+    @classmethod
+    def from_node(cls, node: dict) -> "QuoteLine":
+        speakers = node.get("characters") or []
+        return cls(
+            text=node.get("text"),
+            stage_direction=node.get("stageDirection"),
+            characters=[s["character"] for s in speakers if s.get("character")],
+            actors=[Person.from_name(s["name"], "Cast") for s in speakers if s.get("name")],
+        )
+
+    def __str__(self):
+        speakers = ", ".join(self.characters)
+        direction = f"[{self.stage_direction}] " if self.stage_direction else ""
+        line = f"{direction}{self.text or ''}".strip()
+        return f"{speakers}: {line}" if speakers else line
+
+
+class Quote(BaseModel):
+    """A quote from a title, as one or more lines of dialogue."""
+
+    id: str
+    lines: List[QuoteLine] = Field(default_factory=list)
+    is_spoiler: bool = False
+    users_voted: int = 0
+    users_interested: int = 0
+
+    @classmethod
+    def from_node(cls, node: dict) -> "Quote":
+        score = node.get("interestScore") or {}
+        return cls(
+            id=node["id"],
+            lines=[QuoteLine.from_node(line) for line in node.get("lines") or []],
+            is_spoiler=bool(node.get("isSpoiler")),
+            users_voted=score.get("usersVoted") or 0,
+            users_interested=score.get("usersInterested") or 0,
+        )
+
+    def __str__(self):
+        return "\n".join(map(str, self.lines))
 
 
 class SearchResult(BaseModel):
@@ -454,13 +564,35 @@ class PersonDetail(BaseModel):
         return f"{self.name} ({', '.join(self.knownfor)})"
 
 
+def _episode_fields(node: dict) -> dict:
+    short_id = node["id"].replace("tt", "")
+    ratings = node.get("ratingsSummary") or {}
+    return {
+        "id": short_id,
+        "imdb_id": short_id,
+        "imdbId": node["id"],
+        "title": (node.get("titleText") or {}).get("text") or "",
+        "plot": ((node.get("plot") or {}).get("plotText") or {}).get("plainText") or "",
+        "image_url": (node.get("primaryImage") or {}).get("url"),
+        "rating": ratings.get("aggregateRating"),
+        "votes": ratings.get("voteCount"),
+        "year": (node.get("releaseYear") or {}).get("year"),
+        "release_date": _release_date(node.get("releaseDate")),
+        "kind": (node.get("titleType") or {}).get("id"),
+    }
+
+
+def _episode_number(node: dict) -> dict:
+    return (node.get("series") or {}).get("episodeNumber") or {}
+
+
 class SeasonEpisode(BaseModel):
     id: str  # id without 'tt' prefix, e.g. '1234567'
     imdbId: str
     imdb_id: str
     title: str
-    season: int
-    episode: int
+    season: Optional[int] = None
+    episode: Optional[int] = None
     plot: str
     image_url: Optional[str] = None
     rating: Optional[float] = None
@@ -479,19 +611,30 @@ class SeasonEpisode(BaseModel):
             imdbId=data["id"],
             imdb_id=data["id"].replace("tt", ""),
             title=data["titleText"],
-            season=data["season"],
-            episode=data["episode"],
-            plot=data.get("plot", ""),
-            image_url=data.get("image", {}).get("url", None),
-            rating=data.get("aggregateRating", None),
-            votes=data.get("voteCount", None),
-            year=data.get("releaseYear", None),
-            release_date=_release_date(data["releaseDate"]),
+            season=data.get("season"),
+            episode=data.get("episode"),
+            plot=data.get("plot") or "",
+            image_url=(data.get("image") or {}).get("url"),
+            rating=data.get("aggregateRating"),
+            votes=data.get("voteCount"),
+            year=data.get("releaseYear"),
+            release_date=_release_date(data.get("releaseDate")),
             kind=data.get("type"),
         )
 
+    @classmethod
+    def from_node(cls, node: dict) -> "SeasonEpisode":
+        number = _episode_number(node)
+        return cls(
+            **_episode_fields(node),
+            season=number.get("seasonNumber"),
+            episode=number.get("episodeNumber"),
+        )
+
     def __str__(self):
-        return f"{self.title} (S{self.season:02d}E{self.episode:02d}) - {self.imdbId} ({self.year or 'N/A'}) - {self.kind or 'N/A'}"
+        season = "??" if self.season is None else f"{self.season:02d}"
+        episode = "??" if self.episode is None else f"{self.episode:02d}"
+        return f"{self.title} (S{season}E{episode}) - {self.imdbId} ({self.year or 'N/A'}) - {self.kind or 'N/A'}"
 
 
 class BulkedEpisode(BaseModel):
@@ -517,22 +660,35 @@ class BulkedEpisode(BaseModel):
         Create an EpisodeData instance from bulked episode data dictionary.
         This is used when fetching episodes in bulk from a series.
         """
+        series = data.get("series") or {}
+        ratings = data.get("ratingSummary") or {}
         return cls(
             id=data["titleId"].replace("tt", ""),
             imdbId=data["titleId"],
             imdb_id=data["titleId"].replace("tt", ""),
-            season_number=data.get("series", {}).get("seasonNumber", None),
-            episode_number=data.get("series", {}).get("episodeNumber", None),
+            season_number=series.get("seasonNumber"),
+            episode_number=series.get("episodeNumber"),
             title=data["titleText"],
             genres=data.get("genres") or [],
-            plot=data.get("plot", ""),
-            image_url=data.get("primaryImage", {}).get("url", None),
-            rating=data.get("ratingSummary", {}).get("aggregateRating", None),
-            votes=data.get("ratingSummary", {}).get("voteCount", None),
-            year=data.get("releaseYear", None),
-            release_date=_release_date(data["releaseDate"]),
-            kind=data.get("titleType", {}).get("id", None),
+            plot=data.get("plot") or "",
+            image_url=(data.get("primaryImage") or {}).get("url"),
+            rating=ratings.get("aggregateRating"),
+            votes=ratings.get("voteCount"),
+            year=data.get("releaseYear"),
+            release_date=_release_date(data.get("releaseDate")),
+            kind=(data.get("titleType") or {}).get("id"),
             duration=data.get("runtime"),
+        )
+
+    @classmethod
+    def from_node(cls, node: dict) -> "BulkedEpisode":
+        number = _episode_number(node)
+        return cls(
+            **_episode_fields(node),
+            season_number=number.get("seasonNumber"),
+            episode_number=number.get("episodeNumber"),
+            genres=[g["text"] for g in (node.get("genres") or {}).get("genres") or []],
+            duration=(node.get("runtime") or {}).get("seconds"),
         )
 
     def __str__(self):
@@ -547,7 +703,7 @@ class SeasonEpisodesList(BaseModel):
     """
 
     series_imdbId: str  # The IMDb ID of the series, e.g. 'tt1234567'
-    season_number: int  # The season number, e.g. 1, 2, 3
+    season_number: Union[int, str] = Field(union_mode="left_to_right")
     top_rating_episode: Optional[float] = None
     total_series_episodes: Optional[int] = (
         None  # Total number of episodes in the series
@@ -633,8 +789,8 @@ class ParentalGuideContentDescription(BaseModel):
     @classmethod
     def from_node(cls, node: dict) -> "ParentalGuideContentDescription":
         return cls(
-            is_spoiler=node.get("isSpoiler", False),
-            text=node.get("text", {}).get("plaidHtml", ""),
+            is_spoiler=node.get("isSpoiler") or False,
+            text=(node.get("text") or {}).get("plaidHtml") or "",
         )
 
 
@@ -648,21 +804,22 @@ class ParentalGuideCategory(BaseModel):
 
     @classmethod
     def from_edge(cls, edge: dict) -> "ParentalGuideCategory":
-        cat = edge.get("category", {}) or {}
+        cat = edge.get("category") or {}
         cat_contents = [
-            ParentalGuideContentDescription.from_node(item.get("node", {}) or {})
-            for item in edge.get("guideItems", {}).get("edges", []) or []
+            ParentalGuideContentDescription.from_node(item.get("node") or {})
+            for item in (edge.get("guideItems") or {}).get("edges") or []
         ]
         votesfor = 0
         severity = "NONE"
-        for tm in edge.get("severityBreakdown", []):
-            if tm.get("votedFor", 0) > votesfor:
-                votesfor = tm.get("votedFor", 0)
-                severity = tm.get("voteType", "NONE")
+        for tm in edge.get("severityBreakdown") or []:
+            votes = tm.get("votedFor") or 0
+            if votes > votesfor:
+                votesfor = votes
+                severity = tm.get("voteType") or "NONE"
 
         return cls(
-            id=cat.get("id", ""),
-            text=cat.get("text", ""),
+            id=cat.get("id") or "",
+            text=cat.get("text") or "",
             content_descriptions=cat_contents,
             severity=severity,
         )

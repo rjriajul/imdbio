@@ -25,6 +25,10 @@ def _release_date(result: dict):
     return datetime.date(year, month, day).strftime("%Y-%m-%d")
 
 
+def _minutes(seconds):
+    return int(seconds) // 60 if seconds else None
+
+
 def _dict_votes_(result):
     """
     given a list of lists, convert it to a dict with imdbId as key and (rating, votes) as value
@@ -69,19 +73,10 @@ def _certificates_to_dict(result):
         return {}
     res = {}
     for item in result:
-        cert_id, country_code, country_name, rating_value, rating_reason, regions = item
-        rating = f"{rating_value} " + ", ".join(regions)
+        country_code, country_name, rating_value, regions = item
+        rating = f"{rating_value} " + ", ".join(regions or [])
         if country_code not in res:
             res[country_code] = [country_name, rating]
         else:
             res[country_code][1] += " :: " + rating
     return res
-
-
-def _parse_mpaa(mpaa_certificate_node):
-    if mpaa_certificate_node is None:
-        return ""
-    for certificate in mpaa_certificate_node:
-        if certificate.get("node", {}).get("ratingsBody", {}).get("id") == "MPAA":
-            return certificate.get("node", {}).get("ratingReason", "")
-    return ""

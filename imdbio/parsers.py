@@ -2,8 +2,9 @@
 # Copyright (c) 2025 Tiago Veronesi
 # Modifications Copyright (c) 2025 Riajul
 
-from typing import Optional, List, Dict, Union, Any
+from typing import Optional, List, Dict, Any
 import logging
+import re
 
 import jmespath
 
@@ -26,18 +27,20 @@ from .models import (
     AkaInfo,
     CompanyInfo,
     AkasData,
+    Award,
     AwardInfo,
     ParentalGuideList,
+    Quote,
     TitleMediaItem,
     TitleMediaGallery,
 )
 from .transformers import (
+    _minutes,
     _release_date,
     _dict_votes_,
     _none_to_string_in_list,
     _join,
     _certificates_to_dict,
-    _parse_mpaa,
 )
 
 VIDEO_URL = "https://www.imdb.com/video/"
@@ -45,6 +48,7 @@ TITLE_URL = "https://www.imdb.com/title/"
 COMPANY_URL = "https://www.imdb.com/company/"
 
 logger = logging.getLogger(__name__)
+
 
 newCreditCategoryIdToOldCategoryIdObject = {
     "amzn1.imdb.concept.name_credit_category.a9ab2a8b-9153-4edb-a27a-7c2346830d77": "actor",
@@ -93,811 +97,610 @@ newCreditCategoryIdToOldCategoryIdObject = {
     "amzn1.imdb.concept.name_credit_category.8c952a79-f27c-4e5a-be85-b114b0ecd04e": "transportation_department",
     "amzn1.imdb.concept.name_credit_category.fcb0b804-e618-4044-8a74-79e94d17e3cd": "visual_effects",
     "amzn1.imdb.concept.name_credit_category.c84ecaff-add5-4f2e-81db-102a41881fe3": "writer",
+    "amzn1.imdb.concept.name_credit_category.f22430cb-bc05-4e8f-b734-ae3cc1bf2c66": "voice_actor",
+    "amzn1.imdb.concept.name_credit_category.2f6f759f-166d-4cf8-af96-b6ec20b99e95": "voice_actor_dubbing",
+    "amzn1.imdb.concept.name_credit_group.6e871823-beae-458a-b972-2cdd635ec0d7": "archive_footage",
     # group categories
     "amzn1.imdb.concept.name_credit_group.7510356e-fde9-438e-b3ad-0099ba6bc8ce": "stars",
 }
 
 
-def flip_unique(d: Dict[Any, Any]) -> Dict[Any, Any]:
-    """Flip a dict when values are unique: value -> key."""
-    return {v: k for k, v in d.items()}
+OldCategoryIdToNewCategoryIdObject = {
+    v: k for k, v in newCreditCategoryIdToOldCategoryIdObject.items()
+}
 
-
-OldCategoryIdToNewCategoryIdObject = flip_unique(
-    newCreditCategoryIdToOldCategoryIdObject
+DIRECTOR_GROUP_ID = OldCategoryIdToNewCategoryIdObject["director"]
+STARS_GROUP_ID = OldCategoryIdToNewCategoryIdObject["stars"]
+CREATOR_GROUP_ID = (
+    "amzn1.imdb.concept.name_credit_group.85198717-6c2d-481e-93a5-47858774bcce"
+)
+CAST_GROUP_ID = (
+    "amzn1.imdb.concept.name_credit_group.7caf7d16-5db9-4f4f-8864-d4c6e711c686"
 )
 
+COMPANY_CATEGORIES = (
+    "production",
+    "sales",
+    "distribution",
+    "specialEffects",
+    "miscellaneous",
+)
 
-def pjmespatch(query, data, post_process=None, *args, **kwargs):
-    result = jmespath.search(query, data)
-    # logger.debug("Query %s -> %s", query, result)
-    if post_process:
-        return post_process(result, *args, **kwargs)
-    return result
+_MOVIE_FIELDS = {
+    "metacritic_rating": "metacritic.metascore.score",
+    "plot": "plot.plotText.plainText",
+    "release_country": "releaseDate.country.text",
+    "release_country_code": "releaseDate.country.id",
+    "rating": "ratingsSummary.aggregateRating",
+    "top_rank": "ratingsSummary.topRanking.rank",
+    "votes": "ratingsSummary.voteCount",
+}
+
+_MOVIE_LIST_FIELDS = {
+    "title_akas": "akas.edges[].node.text",
+    "genres": "genres.genres[].text",
+    "interests": "interests.edges[].node.primaryText.text",
+    "filming_locations": "filmingLocations.edges[].node.text",
+    "country_codes": "countriesDetails.countries[].id",
+    "countries": "countriesDetails.countries[].text",
+    "storyline_keywords": "storylineKeywords.edges[].node.text",
+    "production": "production.edges[].node.company.companyText.text",
+    "summaries": "summaries.edges[].node.plotText.plaidHtml",
+    "synopses": "synopses.edges[].node.plotText.plaidHtml",
+    "sound_mixes": "technicalSpecifications.soundMixes.items[].text",
+    "processes": "technicalSpecifications.processes.items[].process",
+    "printed_formats": "technicalSpecifications.printedFormats.items[].printedFormat",
+    "negative_formats": "technicalSpecifications.negativeFormats.items[].negativeFormat",
+    "laboratories": "technicalSpecifications.laboratories.items[].laboratory",
+    "colorations": "technicalSpecifications.colorations.items[].text",
+    "cameras": "technicalSpecifications.cameras.items[].camera",
+    "languages": "spokenLanguages.spokenLanguages[].id",
+    "languages_text": "spokenLanguages.spokenLanguages[].text",
+}
 
 
-def _parse_directors(result):
-    if not result:
-        return []
+def _search_list(query: str, data) -> list:
+    return jmespath.search(query, data) or []
+
+
+def _nodes(connection) -> List[dict]:
+    return [
+        edge["node"]
+        for edge in (connection or {}).get("edges") or []
+        if edge and edge.get("node")
+    ]
+
+
+def _credit_group_key(group_id: str, text: str) -> str:
+    if not group_id.startswith("amzn1."):
+        return group_id
+    known = newCreditCategoryIdToOldCategoryIdObject.get(group_id)
+    return known or re.sub(r"\W+", "_", text.lower()).strip("_")
+
+
+def _people_in_group(groups, group_id: str, factory) -> List[Person]:
+    return [
+        factory(credit)
+        for group in groups or []
+        if (group.get("grouping") or {}).get("groupingId") == group_id
+        for credit in group.get("credits") or []
+    ]
+
+
+def _parse_directors(result) -> List[Person]:
     return [
         Person.from_directors(edge)
-        for group in result
-        if group.get("grouping", {}).get("groupingId")
-        in [OldCategoryIdToNewCategoryIdObject["director"]]
-        for edge in group.get("credits", {}).get("edges", [])
+        for group in result or []
+        if (group.get("grouping") or {}).get("groupingId") == DIRECTOR_GROUP_ID
+        for edge in (group.get("credits") or {}).get("edges") or []
     ]
 
 
-def _parse_directors_crewv2(result):
-    if not result:
-        return []
-    return [
-        Person.from_directors(edge)
-        for group in result
-        if group.get("grouping", {}).get("groupingId")
-        in [OldCategoryIdToNewCategoryIdObject["director"]]
-        for edge in group.get("credits", [])
-    ]
+def _parse_principal_credits_v2_stars(principal_credits_groups) -> List[Person]:
+    return _people_in_group(principal_credits_groups, STARS_GROUP_ID, Person.from_cast)[:3]
 
 
-def _parse_creators(result):
-    if result is None:
-        return []
-    return [
-        Person.from_creators(a)
-        for a in result
-        if a.get("name") and a.get("name").get("id")
-    ]
-
-
-def _parse_credits(result) -> dict:
-    """feed credits from the page 'name' to the PersonDetail model"""
-
-    if result is None:
-        return {}
+def _group_credits(nodes) -> Dict[str, List[MovieBriefInfo]]:
     res: Dict[str, List[MovieBriefInfo]] = {}
-    for itemCast in result:
-        # ['writer', 'tt27665778', 'Horizon: An American Saga - Chapter 2', 'Movie', 'https://m.media-amazon.com/images/M/MV5BMDg1OWI3NTYtY2IwMy00NmQ4LTk5YWUtZmViNmU5YTFkNGU5XkEyXkFqcGc@._V1_.jpg', 2024, None]
-        category = itemCast[0]
-        imdbId = itemCast[1]
-        titleOriginal = itemCast[2]
-        type = itemCast[3]
-        imageUrl = itemCast[4]
-        year = itemCast[5]
-
-        res.setdefault(category, [])
-        res[category].append(
-            MovieBriefInfo(
-                id=imdbId.replace("tt", ""),
-                imdbId=imdbId,
-                imdb_id=imdbId.replace("tt", ""),
-                title=titleOriginal,
-                kind=type,
-                cover_url=imageUrl,
-                url=f"{TITLE_URL}{imdbId}/",
-                year=year,
-            )
+    for node in nodes or []:
+        characters = [c["name"] for c in node.get("characters") or [] if c.get("name")]
+        res.setdefault(node["category"]["id"], []).append(
+            MovieBriefInfo.from_title(node["title"], characters)
         )
     return res
 
 
-def _parse_credits_v2(result) -> dict:
+def _parse_credits_v2(result) -> Dict[str, List[MovieBriefInfo]]:
     """feed credits from the page 'name' to the PersonDetail model"""
-
-    if result is None:
-        return {}
     res: Dict[str, List[MovieBriefInfo]] = {}
-    for itemCastGroup in result:
-        _category_ = itemCastGroup["grouping"]["groupingId"]
-        categoryTextLocalized = itemCastGroup["grouping"]["text"]
-
-        # map new category ids to old ones
-        category_id = newCreditCategoryIdToOldCategoryIdObject.get(
-            _category_, categoryTextLocalized
+    for group in result or []:
+        grouping = group["grouping"]
+        category_id = _credit_group_key(grouping["groupingId"], grouping["text"])
+        res.setdefault(category_id, []).extend(
+            MovieBriefInfo.from_title(edge["node"]["title"])
+            for edge in (group.get("credits") or {}).get("edges") or []
         )
-        res.setdefault(category_id, [])
-        for item_ in itemCastGroup["credits"]["edges"]:
-            titleData = item_["node"]["title"]
-            imdbId = titleData["id"]
-            titleOriginal = titleData["originalTitleText"]["text"]
-            titleLocalized = titleData["titleText"]["text"]
-            title_type = titleData["titleType"]["id"]
-            imageUrl = (
-                titleData["primaryImage"]["url"]
-                if titleData.get("primaryImage")
-                else None
-            )
-            year = (
-                titleData["releaseYear"]["year"]
-                if titleData.get("releaseYear")
-                else None
-            )
+    return res
 
-            res[category_id].append(
-                MovieBriefInfo(
-                    id=imdbId.replace("tt", ""),
-                    imdbId=imdbId,
-                    imdb_id=imdbId.replace("tt", ""),
-                    title=titleOriginal,
-                    title_localized=titleLocalized,
-                    kind=title_type,
-                    cover_url=imageUrl,
-                    url=f"{TITLE_URL}{imdbId}/",
-                    year=year,
+
+def _parse_awards(awards_node) -> AwardInfo:
+    if not awards_node:
+        return AwardInfo(wins=0, nominations=0)
+    prestigious = awards_node[2] if len(awards_node) > 2 else None
+    return AwardInfo(
+        wins=awards_node[0],
+        nominations=awards_node[1] if len(awards_node) > 1 else 0,
+        prestigious_award={
+            "wins": prestigious.get("wins", 0),
+            "nominations": prestigious.get("nominations", 0),
+            "name": (prestigious.get("award") or {}).get("text", ""),
+        }
+        if prestigious
+        else None,
+    )
+
+
+def _parse_categories(categories) -> Dict[str, List[Person]]:
+    res: Dict[str, List[Person]] = {"cast": []}
+    for name in newCreditCategoryIdToOldCategoryIdObject.values():
+        res[name] = []
+
+    for category in categories or []:
+        category_id = _credit_group_key(category["id"], category["name"])
+        for item in category["section"]["items"]:
+            if item.get("isCast"):
+                res["cast"].append(CastMember.from_cast(item))
+            else:
+                res.setdefault(category_id, []).append(
+                    Person.from_category(item, category["name"])
+                )
+    return res
+
+
+def _parse_company_credits(categories) -> Dict[str, List[CompanyInfo]]:
+    res: Dict[str, List[CompanyInfo]] = {}
+    for category in categories or []:
+        cat_id = (category.get("category") or {}).get("id")
+        if not cat_id:
+            continue
+        companies = res.setdefault(cat_id, [])
+        for imdb_id, name, attributes, countries in _search_list(
+            "companyCredits.edges[].node.[company.id,displayableProperty.value.plainText,attributes[].text,countries[].text]",
+            category,
+        ):
+            imdb_id = imdb_id or ""
+            short_id = imdb_id.replace("co", "")
+            companies.append(
+                CompanyInfo(
+                    id=short_id,
+                    imdb_id=short_id,
+                    imdbId=imdb_id,
+                    name=name or "",
+                    url=f"{COMPANY_URL}{imdb_id}/",
+                    attributes=attributes,
+                    countries=countries,
                 )
             )
     return res
 
 
-def _parse_jobs_v2(raw_jobs) -> List[str]:
-    if raw_jobs is None:
-        return []
-    jobs = []
-    for job in raw_jobs:
-        job_name = newCreditCategoryIdToOldCategoryIdObject.get(job, job)
-        jobs.append(job_name)
-    return jobs
+def _credit_item(credit: dict, is_cast: bool) -> dict:
+    name = credit["name"]
+    roles = _nodes(credit.get("creditedRoles"))
+    characters = [c["name"] for role in roles for c in _nodes(role.get("characters"))]
+    attributes = [a["text"] for role in roles for a in role.get("attributes") or []]
+    return {
+        "id": name["id"],
+        "rowTitle": (name.get("nameText") or {}).get("text") or "",
+        "isCast": is_cast,
+        "characters": list(dict.fromkeys(characters)),
+        "attributes": " ".join(f"({text})" for text in dict.fromkeys(attributes)),
+        "imageProps": {"imageModel": name.get("primaryImage")},
+    }
 
 
-def _parse_principal_credits_v2_stars(principal_credits_groups) -> List[Person]:
-    if not principal_credits_groups:
-        return []
-    return [
-        Person.from_cast(edge)
-        for group in principal_credits_groups
-        if group.get("grouping", {}).get("groupingId")
-        in [OldCategoryIdToNewCategoryIdObject["stars"]]
-        for edge in (group.get("credits") or [])
-    ]
+def _credit_category(group: dict) -> dict:
+    grouping = group["grouping"]
+    is_cast = grouping["groupingId"] == CAST_GROUP_ID
+    return {
+        "id": grouping["groupingId"],
+        "name": grouping["text"],
+        "section": {
+            "items": [
+                _credit_item(credit, is_cast) for credit in _nodes(group.get("credits"))
+            ]
+        },
+    }
 
 
-def _parse_awards(awards_node) -> AwardInfo:
-    if awards_node is None:
-        return AwardInfo(wins=0, nominations=0)
-    awards_dict = {}
-    if len(awards_node) > 2 and awards_node[2]:
-        prestigious_award = awards_node[2]
-        award_name = prestigious_award.get("award", {}).get("text", "")
-        wins = prestigious_award.get("wins", 0)
-        nominations = prestigious_award.get("nominations", 0)
-        awards_dict["prestigious_award"] = {
-            "wins": wins,
-            "nominations": nominations,
-            "name": award_name,
-        }
-    awards_dict["wins"] = awards_node[0] if len(awards_node) > 0 else 0
-    awards_dict["nominations"] = awards_node[1] if len(awards_node) > 1 else 0
-    awards = AwardInfo(**awards_dict)
-    return awards
+def parse_graphql_movie(title: dict) -> Optional[MovieDetail]:
+    if not title.get("titleText"):
+        return None
+
+    companies: Dict[str, dict] = {
+        name: {"category": {"id": name}, "companyCredits": {"edges": []}}
+        for name in COMPANY_CATEGORIES
+    }
+    for company in _nodes(title.get("companyCredits")):
+        category = company["category"]
+        companies.setdefault(
+            category["id"], {"category": category, "companyCredits": {"edges": []}}
+        )["companyCredits"]["edges"].append({"node": company})
+
+    detailed = {
+        group["grouping"]["groupingId"]: group
+        for group in _nodes(title.get("detailedCreditGroupings"))
+    }
+    episodes = title.get("episodes") or {}
+    main = {
+        **title,
+        "storylineKeywords": {
+            "edges": [
+                {"node": node["keyword"]["text"]}
+                for node in _nodes(title.get("keywords"))
+            ]
+        },
+        "production": companies["production"]["companyCredits"],
+        "companyCreditCategories": list(companies.values()),
+        "categories": [
+            _credit_category(detailed.get(group["grouping"]["groupingId"], group))
+            for group in _nodes(title.get("creditGroupings"))
+        ],
+        "episodes": {
+            name: {"edges": ((episodes.get(name) or {}).get("edges") or [])[::-1]}
+            for name in ("displayableSeasons", "displayableYears")
+        },
+    }
+    return _build_movie(main, title)
 
 
 def parse_json_movie(raw_json) -> Optional[MovieDetail]:
     logger.debug("Parsing movie JSON")
-    data = {}
-    movie: Union[TvSeriesDetail, TvEpisodeDetail, MovieDetail]
-    mainColumnData = pjmespatch("props.pageProps.mainColumnData", raw_json)
-    if not mainColumnData:
+    page = jmespath.search("props.pageProps", raw_json) or {}
+    main = page.get("mainColumnData")
+    if not main:
         logger.warning("'mainColumnData' not found in movie JSON")
         return None
-    movie_kind = pjmespatch(
-        "props.pageProps.mainColumnData.titleType.id", raw_json
-    )  # movie/tvSeries/tvEpisode
-    data["imdbId"] = pjmespatch(
-        "props.pageProps.mainColumnData.id", raw_json
-    )  # mainColumnData['id']
-    data["imdb_id"] = data["imdbId"].replace("tt", "")  # movie id without 'tt'
-    data["id"] = data["imdb_id"]  # same as imdb_id
-    data["url"] = f"{TITLE_URL}{data['imdbId']}/"
-    data["title"] = pjmespatch(
-        "props.pageProps.aboveTheFoldData.originalTitleText.text", raw_json
-    )
-    data["awards"] = pjmespatch(
-        "props.pageProps.mainColumnData.[wins.total,nominationsExcludeWins.total,prestigiousAwardSummary ]",
-        raw_json,
-        _parse_awards,
-    )
-    data["title_localized"] = pjmespatch(
-        "props.pageProps.aboveTheFoldData.titleText.text", raw_json
-    )
-    data["title_akas"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.akas.edges[].node.text", raw_json
-        )
-        or []
-    )
-    data["kind"] = movie_kind
-    data["metacritic_rating"] = pjmespatch(
-        "props.pageProps.mainColumnData.metacritic.metascore.score", raw_json
-    )
-    data["cover_url"] = pjmespatch(
-        "props.pageProps.aboveTheFoldData.primaryImage.url", raw_json
-    )
-    data["plot"] = pjmespatch(
-        "props.pageProps.mainColumnData.plot.plotText.plainText", raw_json
-    )
+    return _build_movie(main, page.get("aboveTheFoldData") or {})
+
+
+def _build_movie(main: dict, above: dict) -> MovieDetail:
+    imdbId = main["id"]
+    imdb_id = imdbId.replace("tt", "")
+    kind = jmespath.search("titleType.id", main)
+
+    data: Dict[str, Any] = {
+        "imdbId": imdbId,
+        "imdb_id": imdb_id,
+        "id": imdb_id,
+        "url": f"{TITLE_URL}{imdbId}/",
+        "kind": kind,
+        "title": jmespath.search("originalTitleText.text", above),
+        "title_localized": jmespath.search("titleText.text", above),
+        "cover_url": jmespath.search("primaryImage.url", above),
+        "year": jmespath.search("releaseYear.year", above),
+        "year_end": jmespath.search("releaseYear.endYear", above),
+    }
+    for field, query in _MOVIE_FIELDS.items():
+        data[field] = jmespath.search(query, main)
+    for field, query in _MOVIE_LIST_FIELDS.items():
+        data[field] = _search_list(query, main)
+    data["title_akas"] = list(dict.fromkeys(data["title_akas"]))
+
+    data["duration"] = _minutes(jmespath.search("runtime.seconds", above))
+
     # TODO release_date format with datetime...
-    data["release_date"] = pjmespatch(
-        "props.pageProps.mainColumnData.releaseDate", raw_json, _release_date
-    )
-    release_country_data = pjmespatch(
-        "props.pageProps.mainColumnData.releaseDate.country", raw_json
-    )
-    if release_country_data:
-        data["release_country"] = release_country_data.get("text")
-        data["release_country_code"] = release_country_data.get("id")
-    box_office = {}
-    opening = pjmespatch(
-        "props.pageProps.mainColumnData.openingWeekendGross.gross.total.[amount,currency]",
-        raw_json,
-        _join,
-    )
-    if opening:
-        box_office["opening_weekend"] = opening
-    domestic = pjmespatch(
-        "props.pageProps.mainColumnData.lifetimeGross.total.[amount,currency]",
-        raw_json,
-        _join,
-    )
-    if domestic:
-        box_office["domestic"] = domestic
-    if box_office:
-        data["box_office"] = box_office
-    data["year"] = pjmespatch(
-        "props.pageProps.aboveTheFoldData.releaseYear.year", raw_json
-    )
-    data["year_end"] = pjmespatch(
-        "props.pageProps.aboveTheFoldData.releaseYear.endYear", raw_json
-    )
-    data["duration"] = pjmespatch(
-        "props.pageProps.aboveTheFoldData.runtime.seconds",
-        raw_json,
-        lambda x: x / 60 if x else None,
-    )
-    data["rating"] = pjmespatch(
-        "props.pageProps.mainColumnData.ratingsSummary.aggregateRating", raw_json
-    )
-    data["votes"] = pjmespatch(
-        "props.pageProps.mainColumnData.ratingsSummary.voteCount", raw_json
-    )
-    data["genres"] = pjmespatch(
-        "props.pageProps.mainColumnData.genres.genres[].text", raw_json
-    )
-    data["worldwide_gross"] = pjmespatch(
-        "props.pageProps.mainColumnData.worldwideGross.total.[amount,currency]",
-        raw_json,
-        _join,
-    )
-    data["production_budget"] = pjmespatch(
-        "props.pageProps.mainColumnData.productionBudget.budget.[amount,currency]",
-        raw_json,
-        _join,
-    )
-    data["trailers"] = pjmespatch(
-        "props.pageProps.mainColumnData.primaryVideos.edges[].node.id",
-        raw_json,
-        lambda x: [f"{VIDEO_URL}{i}" for i in (x or []) if i],
-    )
-    data["interests"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.interests.edges[].node.primaryText.text",
-            raw_json,
+    data["release_date"] = _release_date(main.get("releaseDate"))
+    data["awards"] = _parse_awards(
+        jmespath.search(
+            "[wins.total,nominationsExcludeWins.total,prestigiousAwardSummary]", main
         )
-        or []
     )
 
-    data["certificates"] = pjmespatch(
-        "props.pageProps.mainColumnData.certificates.edges[].node.[id,country.id,country.text,rating,ratingReason,attributes[].text]",
-        raw_json,
-        _certificates_to_dict,
+    data["worldwide_gross"] = _join(
+        jmespath.search("worldwideGross.total.[amount,currency]", main)
     )
-    data["mpaa"] = pjmespatch(
-        "props.pageProps.mainColumnData.certificates.edges[?node.ratingsBody && node.ratingsBody.id=='MPAA']",
-        raw_json,
-        _parse_mpaa,
+    data["production_budget"] = _join(
+        jmespath.search("productionBudget.budget.[amount,currency]", main)
     )
-    data["certificate"] = pjmespatch(
-        "props.pageProps.mainColumnData.certificates.edges[?node.ratingsBody && node.ratingsBody.id=='MPAA'] | [0].node.rating",
-        raw_json,
-    )
-    data["stars"] = pjmespatch(
-        "props.pageProps.mainColumnData.principalCreditsV2",
-        raw_json,
-        _parse_principal_credits_v2_stars,
-    )
-    data["directors"] = pjmespatch(
-        "props.pageProps.mainColumnData.crewV2",
-        raw_json,
-        _parse_directors_crewv2,
-    )
+    box_office = {
+        "opening_weekend": _join(
+            jmespath.search("openingWeekendGross.gross.total.[amount,currency]", main)
+        ),
+        "domestic": _join(jmespath.search("lifetimeGross.total.[amount,currency]", main)),
+    }
+    data["box_office"] = {k: v for k, v in box_office.items() if v} or None
 
-    if not data["directors"]:  # fallback to old parsing if new one fails
-        data["directors"] = pjmespatch(
-            "props.pageProps.mainColumnData.creditGroupings.edges[].node",
-            raw_json,
-            _parse_directors,
-        )
-
-    data["filming_locations"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.filmingLocations.edges[].node.text",
-            raw_json,
-        )
-        or []
-    )
-    data["country_codes"] = pjmespatch(
-        "props.pageProps.mainColumnData.countriesDetails.countries[].id", raw_json
-    )
-    data["countries"] = pjmespatch(
-        "props.pageProps.mainColumnData.countriesDetails.countries[].text", raw_json
-    )
-    data["storyline_keywords"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.storylineKeywords.edges[].node.text",
-            raw_json,
-        )
-        or []
-    )
-    data["production"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.production.edges[].node.company.companyText.text",
-            raw_json,
-        )
-        or []
-    )
-    data["summaries"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.summaries.edges[].node.plotText.plaidHtml",
-            raw_json,
-        )
-        or []
-    )
-    data["synopses"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.synopses.edges[].node.plotText.plaidHtml",
-            raw_json,
-        )
-        or []
-    )
-    data["sound_mixes"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.soundMixes.items[].text",
-            raw_json,
-        )
-        or []
-    )
-    data["processes"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.processes.items[].process",
-            raw_json,
-        )
-        or []
-    )
-    data["printed_formats"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.printedFormats.items[].printedFormat",
-            raw_json,
-        )
-        or []
-    )
-    data["negative_formats"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.negativeFormats.items[].negativeFormat",
-            raw_json,
-        )
-        or []
-    )
-    data["laboratories"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.laboratories.items[].laboratory",
-            raw_json,
-        )
-        or []
-    )
-    data["colorations"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.colorations.items[].text",
-            raw_json,
-        )
-        or []
-    )
-    data["cameras"] = (
-        pjmespatch(
-            "props.pageProps.mainColumnData.technicalSpecifications.cameras.items[].camera",
-            raw_json,
-        )
-        or []
-    )
-    data["aspect_ratios"] = pjmespatch(
-        "props.pageProps.mainColumnData.technicalSpecifications.aspectRatios.items[].[aspectRatio,attributes[0].text]",
-        raw_json,
-        _none_to_string_in_list,
-    )
-    data["languages"] = pjmespatch(
-        "props.pageProps.mainColumnData.spokenLanguages.spokenLanguages[].id", raw_json
-    )
-    data["languages_text"] = pjmespatch(
-        "props.pageProps.mainColumnData.spokenLanguages.spokenLanguages[].text",
-        raw_json,
-    )
-    # categories
-
-    data["categories"] = {"cast": []}  # init with cast to avoid keyerror
-    # ensure all categories are present
-    [
-        data["categories"].setdefault(c, [])
-        for c in newCreditCategoryIdToOldCategoryIdObject.values()
+    data["trailers"] = [
+        f"{VIDEO_URL}{video_id}"
+        for video_id in _search_list("primaryVideos.edges[].node.id", main)
     ]
-
-    for category in (
-        pjmespatch("props.pageProps.mainColumnData.categories[]", raw_json) or []
-    ):
-        jobtitle = category["name"]
-        _category_id_ = category["id"]
-
-        category_id = newCreditCategoryIdToOldCategoryIdObject.get(
-            _category_id_, _category_id_
+    data["aspect_ratios"] = _none_to_string_in_list(
+        jmespath.search(
+            "technicalSpecifications.aspectRatios.items[].[aspectRatio,attributes[0].text]",
+            main,
         )
-        for category_person in category["section"]["items"]:
-            if category_person.get("isCast", False):
-                # cast is a special case, it has character and order
-                person = CastMember.from_cast(category_person)
-                category_id = "cast"  # override category to 'cast'
-            else:
-                category_person["jobTitle"] = jobtitle
-                person = Person.from_category(category_person)
-            person = person
-
-            data["categories"].setdefault(category_id, [])
-            data["categories"][category_id].append(person)
-
-    # company_credits [ distributors , production_companies, special_effects_companies, etc ]
-    data["company_credits"] = {}
-
-    company_credit_categories = pjmespatch(
-        "props.pageProps.mainColumnData.companyCreditCategories[]", raw_json
     )
-    if company_credit_categories:
-        for company_credits_category in pjmespatch(
-            "props.pageProps.mainColumnData.companyCreditCategories[]", raw_json
-        ):
-            cat_id = company_credits_category.get("category").get("id")
-            if not cat_id:  # sometimes there is no id, skip those
-                continue
-            data["company_credits"].setdefault(cat_id, [])
-            for company in company_credits_category["companyCredits"]["edges"]:
-                company_node = company.get("node", {})
-                company_data = {
-                    "id": company_node.get("company", {})
-                    .get("id", "")
-                    .replace("co", ""),
-                    "imdb_id": company_node.get("company", {})
-                    .get("id", "")
-                    .replace("co", ""),
-                    "imdbId": company_node.get("company", {}).get("id", ""),
-                    "name": company_node.get("displayableProperty", {})
-                    .get("value", {})
-                    .get("plainText", ""),
-                    "url": f"{COMPANY_URL}{company_node.get('company', {}).get('id', '')}/",
-                    "attributes": pjmespatch("[].text", company_node.get("attributes")),
-                    "countries": pjmespatch("[].text", company_node.get("countries")),
-                }
-                data["company_credits"][cat_id].append(CompanyInfo(**company_data))
 
-    # If Series/Episode kind
-    # tvMovie,short,movie,tvEpisode,tvMiniseries,tvSpecial,tvShort,videoGame,video,musicVideo,podcastEpisode,podcastSeries
-    if movie_kind in SERIES_IDENTIFIERS:
+    data["certificates"] = _certificates_to_dict(
+        jmespath.search(
+            "certificates.edges[].node.[country.id,country.text,rating,attributes[].text]",
+            main,
+        )
+    )
+    mpaa = (
+        jmespath.search(
+            "certificates.edges[?node.ratingsBody.id=='MPAA'] | [0].node", main
+        )
+        or {}
+    )
+    data["mpaa"] = mpaa.get("ratingReason", "")
+    data["certificate"] = mpaa.get("rating")
+
+    principal_credits = main.get("principalCreditsV2")
+    data["stars"] = _parse_principal_credits_v2_stars(principal_credits)
+    data["directors"] = _people_in_group(
+        main.get("crewV2"), DIRECTOR_GROUP_ID, Person.from_directors
+    ) or _parse_directors(
+        jmespath.search("creditGroupings.edges[].node", main)
+    )
+    data["categories"] = _parse_categories(main.get("categories"))
+    data["company_credits"] = _parse_company_credits(
+        main.get("companyCreditCategories")
+    )
+
+    if kind in SERIES_IDENTIFIERS:
         data["info_series"] = InfoSeries(
-            display_years=pjmespatch(
-                "props.pageProps.mainColumnData.episodes.displayableYears.edges[].node.year",
-                raw_json,
-            )
-            or [],
-            display_seasons=pjmespatch(
-                "props.pageProps.mainColumnData.episodes.displayableSeasons.edges[].node.season",
-                raw_json,
-            )
-            or [],
-            creators=pjmespatch(
-                "props.pageProps.mainColumnData.principalCreditsV2[0].credits[]",
-                raw_json,
-                _parse_creators,
+            display_years=_search_list(
+                "episodes.displayableYears.edges[].node.year", main
+            ),
+            display_seasons=_search_list(
+                "episodes.displayableSeasons.edges[].node.season", main
+            ),
+            creators=_people_in_group(
+                principal_credits, CREATOR_GROUP_ID, Person.from_creators
             ),
         )
-        logger.info("Parsed series %s", data["imdbId"])
-        movie = TvSeriesDetail.model_validate(data)
-
-    elif movie_kind in EPISODE_IDENTIFIERS:
+        model = TvSeriesDetail
+    elif kind in EPISODE_IDENTIFIERS:
         data["info_episode"] = InfoEpisode(
-            season_n=pjmespatch(
-                "props.pageProps.mainColumnData.series.episodeNumber.seasonNumber",
-                raw_json,
-            ),
-            episode_n=pjmespatch(
-                "props.pageProps.mainColumnData.series.episodeNumber.episodeNumber",
-                raw_json,
-            ),
-            series_imdbId=pjmespatch(
-                "props.pageProps.mainColumnData.series.series.id", raw_json
-            ),
-            series_title=pjmespatch(
-                "props.pageProps.mainColumnData.series.series.originalTitleText.text",
-                raw_json,
-            ),
-            series_title_localized=pjmespatch(
-                "props.pageProps.mainColumnData.series.series.titleText.text", raw_json
-            ),
+            season_n=jmespath.search("series.episodeNumber.seasonNumber", main),
+            episode_n=jmespath.search("series.episodeNumber.episodeNumber", main),
+            series_imdbId=jmespath.search("series.series.id", main),
+            series_title=jmespath.search("series.series.originalTitleText.text", main),
+            series_title_localized=jmespath.search("series.series.titleText.text", main),
         )
-        logger.info("Parsed episode %s", data["imdbId"])
-        movie = TvEpisodeDetail.model_validate(data)
+        model = TvEpisodeDetail
     else:
-        movie = MovieDetail.model_validate(data)
-        logger.info("Parsed movie %s", movie.imdbId)
+        model = MovieDetail
 
+    movie = model.model_validate(data)
+    logger.info("Parsed %s %s", kind, imdbId)
     return movie
 
 
 def parse_json_search(raw_json) -> SearchResult:
-    data = pjmespatch("data.mainSearch.edges[].node.entity", raw_json)
-    title = []
+    titles = []
     people = []
+    for entity in _search_list("data.mainSearch.edges[].node.entity", raw_json):
+        typename = entity.get("__typename")
+        if typename == "Title":
+            titles.append(MovieBriefInfo.from_title(entity))
+        elif typename == "Name":
+            people.append(Person.from_search(entity))
 
-    [
-        people.append(Person.from_search(e))
-        for e in data
-        if e.get("__typename") == "Name"
-    ]
-    [
-        title.append(MovieBriefInfo.from_movie_search(e))
-        for e in data
-        if e.get("__typename") == "Title"
-    ]
-
-    res = SearchResult(titles=title, names=people)
-    logger.info("Parsed search results: %s titles, %s names", len(title), len(people))
-    return res
+    logger.info("Parsed search results: %s titles, %s names", len(titles), len(people))
+    return SearchResult(titles=titles, names=people)
 
 
 def parse_json_person_detail(raw_json) -> PersonDetail:
     logger.debug("Parsing person detail JSON")
+    page = jmespath.search("props.pageProps", raw_json) or {}
+    return _build_person(page.get("mainColumnData") or {}, page.get("aboveTheFold") or {})
 
-    data = dict()
-    data["imdbId"] = pjmespatch(
-        "props.pageProps.aboveTheFold.id", raw_json
-    )  # mainColumnData['id']
-    raw_id = pjmespatch("props.pageProps.mainColumnData.id", raw_json) or ""
-    data["id"] = raw_id.replace("nm", "")
-    data["imdb_id"] = data["id"]  # same as imdb_id
-    data["name"] = pjmespatch("props.pageProps.aboveTheFold.nameText.text", raw_json)
-    data["url"] = f"https://www.imdb.com/name/{data['imdbId']}/"
-    data["knownfor"] = pjmespatch(
-        "props.pageProps.mainColumnData.knownForFeatureV2.credits[*].title.titleText.text",
-        raw_json,
-    ) or []
 
-    if not data["knownfor"]:
-        # fallback to old knownForFeature if knownForFeatureV2 is empty
-        logger.debug("******** Falling back to old  knownForFeature path")
-        data["knownfor"] = pjmespatch(
-            "props.pageProps.mainColumnData.knownForFeature.edges[].node.title.titleText.text",
-            raw_json,
-        ) or []
+def _is_released(credit: dict) -> bool:
+    status = credit["title"].get("productionStatus") or {}
+    stage = (status.get("currentProductionStage") or {}).get("id")
+    return stage in (None, "released")
 
-    data["knownfor2"] = pjmespatch(
-        "props.pageProps.mainColumnData.knownForFeatureV2.credits[].[title.id,title.titleText.text,creditedRoles.edges[].node.text]",
-        raw_json,
-    )
 
-    if not data["knownfor2"]:
-        # fallback to old knownForFeature if knownForFeatureV2 is empty
-        logger.debug("******** Falling back to old  knownForFeature2 path")
-        data["knownfor2"] = pjmespatch(
-            "props.pageProps.mainColumnData.knownForFeature.edges[].node.[title.id,title.titleText.text,credit.characters[].name]",
-            raw_json,
+def parse_graphql_person(name: dict) -> Optional[PersonDetail]:
+    if not name.get("nameText"):
+        return None
+
+    sections: Dict[str, dict] = {"released": {"edges": []}, "unreleased": {"edges": []}}
+    for group in _nodes(name.get("creditGroupings")):
+        credits = _nodes(group.get("credits"))
+        for section, released in (("released", True), ("unreleased", False)):
+            edges = [{"node": c} for c in credits if _is_released(c) is released]
+            if edges:
+                sections[section]["edges"].append(
+                    {"node": {"grouping": group["grouping"], "credits": {"edges": edges}}}
+                )
+    return _build_person({**name, **sections}, name)
+
+
+def _build_person(main: dict, above: dict) -> PersonDetail:
+    imdbId = above.get("id")
+    imdb_id = (main.get("id") or "").replace("nm", "")
+
+    jobs = [
+        newCreditCategoryIdToOldCategoryIdObject.get(job, job)
+        for job in _search_list(
+            "professions[*].professionCategory.linkedCreditCategory.categoryId", main
         )
+    ] or _search_list("jobs[].category.id", main)
 
-    data["image_url"] = pjmespatch(
-        "props.pageProps.aboveTheFold.primaryImage.url", raw_json
-    )
-    data["bio"] = pjmespatch(
-        "props.pageProps.aboveTheFold.bio.text.plainText", raw_json
-    )
-    data["height"] = pjmespatch(
-        "props.pageProps.mainColumnData.height.displayableProperty.value.plainText",
-        raw_json,
-    )
-    data["primary_profession"] = pjmespatch(
-        "props.pageProps.aboveTheFold.primaryProfessions[].category.id", raw_json
-    )
-    data["birth_date"] = pjmespatch(
-        "props.pageProps.aboveTheFold.birthDate.date", raw_json
-    )
-    data["birth_place"] = pjmespatch(
-        "props.pageProps.mainColumnData.birthLocation.text", raw_json
-    )
-    data["death_date"] = pjmespatch(
-        "props.pageProps.aboveTheFold.deathDate.date", raw_json
-    )
-    data["death_place"] = pjmespatch(
-        "props.pageProps.mainColumnData.deathLocation.text", raw_json
-    )
-    data["death_reason"] = pjmespatch(
-        "props.pageProps.mainColumnData.deathReason.text", raw_json
-    )
-    data["jobs"] = pjmespatch(
-        "props.pageProps.mainColumnData.professions[*].professionCategory.linkedCreditCategory.categoryId",
-        raw_json,
-        _parse_jobs_v2,
-    )
-
-    if data["jobs"] is None:
-        # fallback to old jobs path if professions is empty
-        logger.debug("******** Falling back to old  jobs path")
-        data["jobs"] = pjmespatch(
-            "props.pageProps.mainColumnData.jobs[].category.id", raw_json
+    person = PersonDetail(
+        id=imdb_id,
+        imdb_id=imdb_id,
+        imdbId=imdbId,
+        name=jmespath.search("nameText.text", above),
+        url=f"https://www.imdb.com/name/{imdbId}/",
+        knownfor=_search_list("knownForFeatureV2.credits[*].title.titleText.text", main)
+        or _search_list("knownForFeature.edges[].node.title.titleText.text", main),
+        image_url=jmespath.search("primaryImage.url", above),
+        bio=jmespath.search("bio.text.plainText", above),
+        height=jmespath.search("height.displayableProperty.value.plainText", main),
+        primary_profession=_search_list("primaryProfessions[].category.id", above),
+        birth_date=jmespath.search("birthDate.date", above),
+        birth_place=jmespath.search("birthLocation.text", main),
+        death_date=jmespath.search("deathDate.date", above),
+        death_place=jmespath.search("deathLocation.text", main),
+        death_reason=jmespath.search("deathReason.text", main),
+        jobs=jobs,
+        credits=_parse_credits_v2(jmespath.search("released.edges[].node", main))
+        or _group_credits(
+            jmespath.search(
+                "releasedPrimaryCredits[].credits[].edges[].node[]", main
+            )
+        ),
+        unreleased_credits=_parse_credits_v2(
+            jmespath.search("unreleased.edges[].node", main)
         )
-
-    # Released credits v2
-    data["credits"] = pjmespatch(
-        "props.pageProps.mainColumnData.released.edges[].node",
-        raw_json,
-        _parse_credits_v2,
+        or _group_credits(
+            jmespath.search(
+                "unreleasedPrimaryCredits[].credits[].edges[].node[]", main
+            )
+        ),
     )
-
-    if not data["credits"]:
-        # fallback to old credits path if released is empty
-        logger.debug("******** Falling back to old  credits path")
-        data["credits"] = pjmespatch(
-            "props.pageProps.mainColumnData.releasedPrimaryCredits[].credits[].edges[].node[].[category.id,title.id,title.originalTitleText.text,title.titleType.id,title.primaryImage.url,title.releaseYear.year,titleGenres.genres[].genre.text]",
-            raw_json,
-            _parse_credits,
-        )
-
-    # Unreleased credits v2
-    data["unreleased_credits"] = pjmespatch(
-        "props.pageProps.mainColumnData.unreleased.edges[].node",
-        raw_json,
-        _parse_credits_v2,
-    )
-
-    if not data["unreleased_credits"]:
-        # fallback to old unreleased credits path if unreleased is empty
-        logger.debug("******** Falling back to old  unreleased credits path")
-        data["unreleased_credits"] = pjmespatch(
-            "props.pageProps.mainColumnData.releasedPrimaryCredits[].credits[].edges[].node[].[category.id,title.id,title.originalTitleText.text,title.titleType.id,title.primaryImage.url,title.releaseYear.year,titleGenres.genres[].genre.text]",
-            raw_json,
-            _parse_credits,
-        )
-
-    person = PersonDetail.model_validate(data)
     logger.info("Parsed person %s", person.name)
     return person
 
 
 def parse_json_season_episodes(raw_json) -> SeasonEpisodesList:
-    series_imdbId = pjmespatch("props.pageProps.contentData.data.title.id", raw_json)
-    current_season = pjmespatch(
-        "props.pageProps.contentData.section.currentSeason", raw_json
-    )
-    top_rated_episode = pjmespatch(
-        "props.pageProps.contentData.data.title.episodes.topRated.edges[0].node.ratingsSummary.aggregateRating",
-        raw_json,
-    )
-    total_series_episodes = pjmespatch(
-        "props.pageProps.contentData.data.title.episodes.totalEpisodes.total", raw_json
-    )
-    total_series_seasons = len(
-        pjmespatch("props.pageProps.contentData.data.title.episodes.seasons", raw_json)
-    )
-    top_ten_episodes = pjmespatch(
-        "props.pageProps.contentData.data.title.episodes.topTenEpisodes.edges[].[node.id,node.ratingsSummary.aggregateRating,node.ratingsSummary.voteCount]",
-        raw_json,
-        _dict_votes_,
-    )
     logger.debug("Parsing episodes JSON")
-    season_episodes = []
-    for episode_data in pjmespatch(
-        "props.pageProps.contentData.section.episodes.items", raw_json
-    ):
-        season_episodes.append(SeasonEpisode.from_episode_data(episode_data))
-
-    episodes_list_object = SeasonEpisodesList(
-        series_imdbId=series_imdbId,  # remove 'tt' prefix
-        season_number=current_season,
-        top_rating_episode=top_rated_episode,
-        total_series_episodes=total_series_episodes,
-        total_series_seasons=total_series_seasons,
-        top_ten_episodes=top_ten_episodes,
-        episodes=season_episodes,
+    content = jmespath.search("props.pageProps.contentData", raw_json) or {}
+    title = jmespath.search("data.title", content) or {}
+    episodes = [
+        SeasonEpisode.from_episode_data(episode)
+        for episode in _search_list("section.episodes.items", content)
+    ]
+    logger.info("Parsed %d episodes for season", len(episodes))
+    return SeasonEpisodesList(
+        series_imdbId=title.get("id"),
+        season_number=jmespath.search("section.currentSeason", content),
+        top_rating_episode=jmespath.search(
+            "episodes.topRated.edges[0].node.ratingsSummary.aggregateRating", title
+        ),
+        total_series_episodes=jmespath.search("episodes.totalEpisodes.total", title),
+        total_series_seasons=len(_search_list("episodes.seasons", title)),
+        top_ten_episodes=_dict_votes_(
+            jmespath.search(
+                "episodes.topTenEpisodes.edges[].[node.id,node.ratingsSummary.aggregateRating,node.ratingsSummary.voteCount]",
+                title,
+            )
+        ),
+        episodes=episodes,
     )
-    logger.info("Parsed %d episodes for season", len(season_episodes))
-    return episodes_list_object
 
 
 def parse_json_bulked_episodes(raw_json) -> List[BulkedEpisode]:
-    all_episodes = []
-    for episode_data in pjmespatch(
-        "props.pageProps.searchResults.titleResults.titleListItems", raw_json
-    ):
-        all_episodes.append(BulkedEpisode.from_bulked_episode_data(episode_data))
+    all_episodes = [
+        BulkedEpisode.from_bulked_episode_data(episode)
+        for episode in _search_list(
+            "props.pageProps.searchResults.titleResults.titleListItems", raw_json
+        )
+    ]
     logger.info("Parsed %d bulked episodes", len(all_episodes))
     return all_episodes
 
 
+def parse_graphql_season(title: dict, season, nodes: List[dict]) -> SeasonEpisodesList:
+    top_ten = _dict_votes_(
+        [
+            (
+                node["id"],
+                (node.get("ratingsSummary") or {}).get("aggregateRating"),
+                (node.get("ratingsSummary") or {}).get("voteCount"),
+            )
+            for node in _nodes(jmespath.search("episodes.topTenEpisodes", title))
+        ]
+    )
+    return SeasonEpisodesList(
+        series_imdbId=title["id"],
+        season_number=season,
+        top_rating_episode=top_ten[0]["rating"] if top_ten else None,
+        total_series_episodes=jmespath.search("episodes.totalEpisodes.total", title),
+        total_series_seasons=len(_search_list("episodes.seasons", title)),
+        top_ten_episodes=top_ten,
+        episodes=[SeasonEpisode.from_node(node) for node in nodes],
+    )
+
+
+def parse_graphql_episodes(nodes: List[dict]) -> List[BulkedEpisode]:
+    return [BulkedEpisode.from_node(node) for node in nodes]
+
+
+def parse_awards(nodes: List[dict]) -> List[Award]:
+    return [Award.from_node(node) for node in nodes]
+
+
+def parse_quotes(nodes: List[dict]) -> List[Quote]:
+    return [Quote.from_node(node) for node in nodes]
+
+
 def parse_json_akas(raw_json) -> AkasData:
     logger.debug("Parsing akas JSON")
-    imdb_id = pjmespatch("id", raw_json)
     akas = [
-        AkaInfo.from_data(*a)
-        for a in pjmespatch(
-            "akas.edges[].node[].[title, country.code,country.name, language.code, language.name]",
+        AkaInfo.from_data(*aka)
+        for aka in _search_list(
+            "akas.edges[].node.[title,country.code,country.name,language.code,language.name]",
             raw_json,
         )
     ]
-    return AkasData(imdbId=imdb_id, akas=akas)
+    return AkasData(imdbId=raw_json["id"], akas=akas)
 
 
-def parse_json_trivia(raw_json: dict) -> List[Any]:
-    trivia_edges = pjmespatch("trivia.edges[]", raw_json)
-    trivia_list = []
-    for node in [edge.get("node", {}) for edge in trivia_edges]:
-        trivia_item = {
-            # "id": node.get("id"),
-            "body": node.get("displayableArticle", {}).get("body", {}).get("plaidHtml"),
-            "interestScore": node.get("interestScore", {}),
+def parse_json_interests(raw_json: dict) -> List[str]:
+    return [
+        text
+        for text in _search_list("interests.edges[].node.primaryText.text", raw_json)
+        if text
+    ]
+
+
+def parse_trivia(nodes: List[dict]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "body": jmespath.search("displayableArticle.body.plaidHtml", node),
+            "interestScore": node.get("interestScore") or {},
         }
-        trivia_list.append(trivia_item)
-    return trivia_list
+        for node in nodes
+    ]
 
 
-def parse_json_reviews(raw_json: dict) -> List[Any]:
-    reviews_edges = pjmespatch("reviews.edges[]", raw_json)
-    reviews_list = []
-    for edge in reviews_edges:
-        review_item = {
-            "spoiler": pjmespatch("node.spoiler", edge),
-            "summary": pjmespatch("node.summary.originalText", edge),
-            "text": pjmespatch("node.text.originalText.plaidHtml", edge),
-            "authorRating": pjmespatch("node.authorRating", edge),
-            "downVotes": pjmespatch("node.helpfulness.downVotes", edge),
-            "upVotes": pjmespatch("node.helpfulness.upVotes", edge),
-        }
-        reviews_list.append(review_item)
-    return reviews_list
+def parse_reviews(nodes: List[dict]) -> List[Dict[str, Any]]:
+    return _search_list(
+        "[].{spoiler: spoiler, summary: summary.originalText, "
+        "text: text.originalText.plaidHtml, authorRating: authorRating, "
+        "downVotes: helpfulness.downVotes, upVotes: helpfulness.upVotes}",
+        nodes,
+    )
 
 
-def parse_json_filmography(raw_json) -> Dict[str, List[MovieBriefInfo]]:
-    filmography_edges = pjmespatch("credits.edges[].node", raw_json)
-    if not filmography_edges:
-        return {}
-    credits_by_job = {}
-    for edge in filmography_edges:
-        jobid = pjmespatch("category.id", edge)
-        credits_by_job.setdefault(jobid, []).append(
-            MovieBriefInfo.from_filmography(pjmespatch("title", edge))
-        )
-    return credits_by_job
+def parse_filmography(nodes: List[dict]) -> Dict[str, List[MovieBriefInfo]]:
+    return _group_credits(nodes)
 
 
-def parse_json_parental_guide(raw_json):
-    """Return ParentalGuideData or None."""
+def parse_json_parental_guide(raw_json) -> Optional[ParentalGuideList]:
     return ParentalGuideList.from_raw(raw_json.get("parentsGuide"))
 
 
-def parse_json_title_media(raw_json) -> TitleMediaGallery:
-    images = raw_json.get("images") or {}
-    if not images:
-        return TitleMediaGallery(total=0, items=[])
-    edges = images.get("edges") or []
-    items = []
-    for edge in edges:
-        node = edge.get("node") or {}
-        caption_data = node.get("caption") or {}
-        items.append(TitleMediaItem(
-            id=node.get("id", ""),
-            url=node.get("url", ""),
-            caption=caption_data.get("plainText") if isinstance(caption_data, dict) else caption_data,
+def parse_title_media(total: int, nodes: List[dict]) -> TitleMediaGallery:
+    items = [
+        TitleMediaItem(
+            id=node.get("id") or "",
+            url=node.get("url") or "",
+            caption=(node.get("caption") or {}).get("plainText"),
             width=node.get("width"),
             height=node.get("height"),
             type=node.get("type"),
-        ))
-    return TitleMediaGallery(total=images.get("total", 0), items=items)
+            copyright=node.get("copyright"),
+            names=[Person.from_name(name) for name in node.get("names") or []],
+            titles=[MovieBriefInfo.from_title(t) for t in node.get("titles") or []],
+        )
+        for node in nodes
+    ]
+    return TitleMediaGallery(total=total, items=items)

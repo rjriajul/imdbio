@@ -45,7 +45,7 @@ dependencies = [
     "pydantic",
     "jmespath",
     "deprecated",
-    'curl_cffi',
+    'curl_cffi>=0.17.0',
     'cryptography'
 ]
 license = "MIT"

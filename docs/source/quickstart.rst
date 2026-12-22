@@ -43,3 +43,6 @@ Work with series
     episodes = get_season_episodes("tt1520211", season=1)  # Walking Dead
     for ep in episodes.episodes[:3]:
         print(ep.title, ep.rating, ep.plot[:80] + "...")
+
+Results are cached for the life of the process. Call
+:func:`~imdbio.services.clear_all_caches` to fetch fresh data.

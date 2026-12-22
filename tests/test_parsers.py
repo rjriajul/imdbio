@@ -100,6 +100,89 @@ def test_parse_json_movie():
     assert any("Neo" in s for s in movie.synopses)
 
 
+def _page(raw_json):
+    return raw_json["props"]["pageProps"]
+
+
+def test_movie_runtime_with_leftover_seconds():
+    raw_json = load_sample("sample_resource.json")
+    _page(raw_json)["aboveTheFoldData"]["runtime"]["seconds"] = 8190
+    assert parsers.parse_json_movie(raw_json).duration == 136
+
+
+def test_movie_certificate_without_attributes():
+    raw_json = load_sample("sample_resource.json")
+    for edge in _page(raw_json)["mainColumnData"]["certificates"]["edges"]:
+        edge["node"]["attributes"] = None
+    assert "US" in parsers.parse_json_movie(raw_json).certificates
+
+
+def test_crew_listed_after_a_cast_item_stays_in_its_category():
+    categories = [
+        {
+            "id": "crew",
+            "name": "Crew",
+            "section": {
+                "items": [
+                    {"id": "nm1", "rowTitle": "A", "isCast": True},
+                    {"id": "nm2", "rowTitle": "B"},
+                ]
+            },
+        }
+    ]
+    result = parsers._parse_categories(categories)
+    assert [p.name for p in result["cast"]] == ["A"]
+    assert [(p.name, p.job) for p in result["crew"]] == [("B", "Crew")]
+
+
+def test_series_without_creator_group_has_no_creators():
+    raw_json = load_sample("sample_series.json")
+    main = _page(raw_json)["mainColumnData"]
+    main["principalCreditsV2"] = main["principalCreditsV2"][1:]
+    series = parsers.parse_json_movie(raw_json)
+    assert series.stars
+    assert series.info_series.creators == []
+
+
+def test_person_old_layout_keeps_released_and_unreleased_apart():
+    raw_json = load_sample("sample_person.json")
+    page = _page(raw_json)
+    main = page["mainColumnData"]
+    main["released"] = main["unreleased"] = main["professions"] = None
+    page["aboveTheFold"]["primaryProfessions"] = None
+    title = {"id": "tt1", "originalTitleText": {"text": "Old"}}
+    main["releasedPrimaryCredits"] = [
+        {
+            "credits": [
+                {"edges": [{"node": {"category": {"id": "actor"}, "title": title}}]}
+            ]
+        }
+    ]
+    main["jobs"] = [{"category": {"id": "actor"}}]
+
+    person = parsers.parse_json_person_detail(raw_json)
+    assert person.credits["actor"][0].title == "Old"
+    assert person.unreleased_credits == {}
+    assert person.jobs == ["actor"]
+    assert person.primary_profession == []
+
+
+def test_page_with_plain_category_ids_keeps_them_as_keys():
+    categories = parsers.parse_json_movie(load_sample("sample_episode.json")).categories
+    counts = {name: len(people) for name, people in categories.items() if people}
+    assert counts["writer"] == 9
+    assert counts["producer"] == 11
+    assert counts["make_up_department"] == 10
+    assert "writers" not in categories
+
+
+def test_null_connections_parse_as_empty():
+    assert parsers.parse_json_search({"data": {"mainSearch": None}}).titles == []
+    assert parsers.parse_json_interests({"interests": None}) == []
+    assert parsers.parse_json_akas({"id": "tt1", "akas": None}).akas == []
+    assert parsers.parse_json_bulked_episodes({}) == []
+
+
 def test_parse_json_search():
     raw_json = load_sample("sample_search.json")
     result = parsers.parse_json_search(raw_json)
@@ -191,7 +274,7 @@ def test_parse_awards_with_missing_prestigious_award():
     awards = parsers._parse_awards(awards_node)
     assert awards.wins == 2
     assert awards.nominations == 4
-    assert "prestigious_award" not in awards
+    assert awards.prestigious_award is None
 
 
 def test_parse_awards_with_empty_node():
@@ -199,7 +282,7 @@ def test_parse_awards_with_empty_node():
     awards = parsers._parse_awards(awards_node)
     assert awards.wins == 0
     assert awards.nominations == 0
-    assert "prestigious_award" not in awards
+    assert awards.prestigious_award is None
 
 
 def test_parse_awards_with_none_node():
@@ -207,7 +290,7 @@ def test_parse_awards_with_none_node():
     awards = parsers._parse_awards(awards_node)
     assert awards.wins == 0
     assert awards.nominations == 0
-    assert "prestigious_award" not in awards
+    assert awards.prestigious_award is None
 
 
 def test_parse_awards_with_partial_prestigious_award():
@@ -233,7 +316,7 @@ def test_parse_awards_with_partial_prestigious_award_none():
     awards = parsers._parse_awards(awards_node)
     assert awards.wins == 1
     assert awards.nominations == 2
-    assert "prestigious_award" not in awards
+    assert awards.prestigious_award is None
 
 
 def test_parse_principal_credits_v2_stars_with_none_credits():

@@ -2,49 +2,66 @@
 # Copyright (c) 2025 Tiago Veronesi
 # Modifications Copyright (c) 2025 Riajul
 
-import random
 import re
 from pathlib import Path
-from typing import Optional, Dict, Union, List, Tuple, Any
+from typing import Callable, Iterable, Optional, Dict, Union, List, Tuple, Any
+from urllib.parse import quote
 from functools import lru_cache
-from time import time
 import logging
 import niquests
 import json
-from lxml import html
+from lxml import etree, html
 from enum import Enum
-from .locale import _retrieve_url_lang, _get_country_code_from_lang_locale
-from .exceptions import HTTPError, WAFError, GraphQLError, ParseError
+from . import queries
+from .locale import (
+    _get_country_code_from_lang_locale,
+    _get_language_tag,
+    _retrieve_url_lang,
+)
+from .exceptions import ImdbioError, HTTPError, WAFError, GraphQLError, ParseError
 from .proxy import get_proxies
 
 from .models import (
+    Award,
+    CreditRole,
+    DEFAULT_ROLES,
+    MovieBriefInfo,
+    Quote,
     SearchResult,
     MovieDetail,
     SeasonEpisodesList,
     PersonDetail,
+    BulkedEpisode,
+    ParentalGuideList,
     AkasData,
     TitleMediaGallery,
 )
 from .parsers import (
+    parse_awards,
+    parse_filmography,
+    parse_graphql_episodes,
+    parse_graphql_movie,
+    parse_graphql_person,
+    parse_graphql_season,
     parse_json_movie,
     parse_json_search,
     parse_json_person_detail,
     parse_json_season_episodes,
     parse_json_bulked_episodes,
     parse_json_akas,
-    parse_json_trivia,
-    parse_json_reviews,
-    parse_json_filmography,
+    parse_json_interests,
     parse_json_parental_guide,
-    parse_json_title_media,
+    parse_quotes,
+    parse_reviews,
+    parse_title_media,
+    parse_trivia,
 )
-from .aws import AwsSolver
+from .aws import AwsSolver, IMPERSONATE
 from curl_cffi import requests as curl_requests
-
-IMPERSONATE = "chrome152_macos"
 
 logger = logging.getLogger(__name__)
 
+BASE_URL = "https://www.imdb.com"
 GRAPHQL_URL = "https://api.graphql.imdb.com/"
 
 _WAF_COOKIE_FILE = Path.cwd() / ".cache" / "imdbio" / "waf_cookies.json"
@@ -66,9 +83,10 @@ def _load_waf_cookies() -> Optional[Dict]:
     try:
         if _WAF_COOKIE_FILE.exists():
             data = json.loads(_WAF_COOKIE_FILE.read_text(encoding="utf-8"))
-            logger.debug("Loaded WAF cookies from %s", _WAF_COOKIE_FILE)
-            _waf_cookies = data
-            return _waf_cookies
+            if isinstance(data["aws-waf-token"], str):
+                logger.debug("Loaded WAF cookies from %s", _WAF_COOKIE_FILE)
+                _waf_cookies = data
+                return _waf_cookies
     except Exception as exc:
         logger.debug("Could not load WAF cookies from cache file: %s", exc)
     _waf_cookies = None
@@ -92,9 +110,8 @@ def _delete_waf_cookie_file() -> None:
     global _waf_cookies
     _waf_cookies = None
     try:
-        if _WAF_COOKIE_FILE.exists():
-            _WAF_COOKIE_FILE.unlink()
-            logger.debug("Deleted WAF cookie cache file %s", _WAF_COOKIE_FILE)
+        _WAF_COOKIE_FILE.unlink(missing_ok=True)
+        logger.debug("Deleted WAF cookie cache file %s", _WAF_COOKIE_FILE)
     except Exception as exc:
         logger.debug("Could not delete WAF cookie cache file: %s", exc)
 
@@ -126,15 +143,20 @@ title_type_search_type = {
 TitleFilter = Union[TitleType, Tuple[TitleType, ...]]
 
 
-def normalize_imdb_id(imdb_id: str, locale: Optional[str] = None):
-    imdb_id = str(imdb_id)
-    num = int(re.sub(r"\D", "", imdb_id))
-    lang = _retrieve_url_lang(locale)
-    imdb_id = f"{num:07d}"
-    return imdb_id, lang
+def normalize_imdb_id(
+    imdb_id: Union[str, int], locale: Optional[str] = None
+) -> Tuple[str, str]:
+    text = str(imdb_id)
+    match = re.search(r"(?:tt|nm)(\d{7,})", text, re.IGNORECASE)
+    num = int(match.group(1) if match else re.sub(r"\D", "", text))
+    return f"{num:07d}", _retrieve_url_lang(locale)
 
 
-def get_cookies(text, user_agent, force=False):
+def _page_url(path: str, lang: str) -> str:
+    return f"{BASE_URL}/{lang}{path}" if lang else f"{BASE_URL}{path}"
+
+
+def get_cookies(text, user_agent):
     logger.debug("Starting WAF challenge solver...")
     try:
         solver = AwsSolver(
@@ -172,16 +194,25 @@ def request_json_url(url: str) -> Any:
             response_text=response_text,
         )
 
-    tree = html.fromstring(resp.content or b"")
-    script = tree.xpath('//script[@id="__NEXT_DATA__"]/text()')
-    if not script or type(script) is not list:
+    try:
+        tree = html.fromstring(resp.content or b"")
+        script = tree.xpath('//script[@id="__NEXT_DATA__"]/text()')
+    except etree.ParserError:
+        script = None
+    if not script:
         logger.error("No script found with id '__NEXT_DATA__'")
         raise ParseError(
             f"No '__NEXT_DATA__' script tag found in the response from {url}",
             url=url,
         )
-    raw_json = json.loads(str(script[0]))
-    return raw_json
+    try:
+        return json.loads(script[0])
+    except json.JSONDecodeError as exc:
+        logger.error("Invalid JSON in '__NEXT_DATA__' from %s: %s", url, exc)
+        raise ParseError(
+            f"Invalid '__NEXT_DATA__' JSON in the response from {url}: {exc}",
+            url=url,
+        ) from exc
 
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
@@ -223,8 +254,6 @@ def request_handler(url: str) -> Any:
     proxies = get_proxies()
     waf_cookies = _load_waf_cookies()
     resp = _http_get(url, waf_cookies, proxies)
-    if resp.status_code == 200:
-        return resp
     if resp.status_code != 202:
         return resp
     # 202 = WAF challenge — solve and retry
@@ -255,8 +284,21 @@ def request_handler(url: str) -> Any:
 
 
 def request_graphql_url(headers, search_term, payload, url) -> Any:
-    headers = {"Referer": "https://www.imdb.com/", **headers}
-    resp = niquests.post(url, headers=headers, json=payload, proxies=get_proxies())
+    headers = {
+        "Referer": "https://www.imdb.com/",
+        "x-imdb-client-name": "imdb-web-next",
+        **headers,
+    }
+    try:
+        resp = niquests.post(url, headers=headers, json=payload, proxies=get_proxies())
+        data = resp.json() if resp.status_code == 200 else {}
+    except niquests.exceptions.RequestException as exc:
+        logger.error("GraphQL request failed: %s", type(exc).__name__)
+        raise GraphQLError(
+            f"GraphQL request failed for {search_term!r}: {exc}",
+            url=url,
+            query_term=search_term,
+        ) from exc
     if resp.status_code != 200:
         logger.error("GraphQL request failed: %s", resp.status_code)
         raise GraphQLError(
@@ -266,8 +308,7 @@ def request_graphql_url(headers, search_term, payload, url) -> Any:
             status_code=resp.status_code,
             response_text=(resp.text or "")[:500],
         )
-    data = resp.json()
-    if "errors" in data:
+    if data.get("errors"):
         logger.error("GraphQL error: %s", data["errors"])
         raise GraphQLError(
             f"GraphQL error for {search_term!r}: {data['errors']}",
@@ -278,9 +319,78 @@ def request_graphql_url(headers, search_term, payload, url) -> Any:
     return data
 
 
+PAGE_SIZE = 250
+REVIEWS_PAGE_SIZE = 50
+
+
+def _graphql_headers(lang: str) -> Dict[str, str]:
+    return {
+        "Content-Type": "application/json",
+        "x-imdb-user-country": _get_country_code_from_lang_locale(lang),
+        "x-imdb-user-language": _get_language_tag(lang),
+    }
+
+
+def _query_entity(query: str, imdb_id: str, lang: str, **variables) -> dict:
+    payload = {"query": query, "variables": {"id": imdb_id, **variables}}
+    data = request_graphql_url(_graphql_headers(lang), imdb_id, payload, GRAPHQL_URL)
+    root = "name" if imdb_id.startswith("nm") else "title"
+    return (data.get("data") or {}).get(root) or {}
+
+
+def _query_pages(
+    query: str,
+    imdb_id: str,
+    lang: str,
+    path: Tuple[str, ...],
+    limit: Optional[int] = None,
+    page_size: int = PAGE_SIZE,
+    **variables,
+) -> Tuple[dict, dict, List[dict]]:
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    nodes: List[dict] = []
+    after = None
+    while True:
+        first = page_size if limit is None else min(page_size, limit - len(nodes))
+        entity = _query_entity(
+            query, imdb_id, lang, first=first, after=after, **variables
+        )
+        connection = entity
+        for key in path:
+            connection = connection.get(key) or {}
+        nodes += [edge["node"] for edge in connection.get("edges") or []]
+        page_info = connection.get("pageInfo") or {}
+        if not page_info.get("hasNextPage") or len(nodes) == limit:
+            return entity, connection, nodes
+        after = page_info["endCursor"]
+
+
+def _api_or_page(imdb_id: str, from_api: Callable, from_page: Callable) -> Any:
+    try:
+        return from_api()
+    except GraphQLError as api_error:
+        logger.warning("IMDb API failed for %s, trying the web page", imdb_id)
+        try:
+            return from_page()
+        except (ImdbioError, curl_requests.exceptions.RequestException) as page_error:
+            raise api_error from page_error
+
+
+def _page_json(path: str, lang: str, required: str) -> Any:
+    url = _page_url(path, lang)
+    raw_json = request_json_url(url)
+    page = (raw_json.get("props") or {}).get("pageProps") or {}
+    if not page.get(required):
+        raise ParseError(f"No '{required}' in the response from {url}", url=url)
+    return raw_json
+
+
 def get_movie(imdb_id: str, locale: Optional[str] = None) -> Optional[MovieDetail]:
     """Fetch movie details from IMDb using the provided IMDb ID as string,
     preserve the 'tt' prefix or not, it will be stripped in the function.
+    Returns None when IMDb has no title with this ID. Each department in
+    ``categories`` holds up to 250 people.
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     return _get_movie_inner(imdb_id, lang)
@@ -288,12 +398,23 @@ def get_movie(imdb_id: str, locale: Optional[str] = None) -> Optional[MovieDetai
 
 @lru_cache(maxsize=128)
 def _get_movie_inner(imdb_id: str, lang: str) -> Optional[MovieDetail]:
-    url = f"https://www.imdb.com{f'/{lang}' if lang else ''}/title/tt{imdb_id}/reference"
     logger.info("Fetching movie %s", imdb_id)
-    raw_json = request_json_url(url)
-    movie = parse_json_movie(raw_json)
-    logger.debug("Fetched url %s", url)
+    movie = _api_or_page(
+        f"tt{imdb_id}",
+        lambda: parse_graphql_movie(
+            _query_entity(queries.MOVIE_QUERY, f"tt{imdb_id}", lang)
+        ),
+        lambda: _movie_from_page(imdb_id, lang),
+    )
+    if movie is None:
+        logger.warning("No title found for %s", imdb_id)
     return movie
+
+
+def _movie_from_page(imdb_id: str, lang: str) -> Optional[MovieDetail]:
+    return parse_json_movie(
+        _page_json(f"/title/tt{imdb_id}/reference", lang, "mainColumnData")
+    )
 
 
 def search_title(
@@ -304,8 +425,9 @@ def search_title(
     title_type: Optional[TitleFilter] = None,
 ) -> Optional[SearchResult]:
     lang = _retrieve_url_lang(locale)
-    country_code = _get_country_code_from_lang_locale(lang)
-    return _search_title_inner(search_term, year, exact_match, lang, country_code, title_type)
+    if title_type is not None and not isinstance(title_type, TitleType):
+        title_type = tuple(map(TitleType, title_type))
+    return _search_title_inner(search_term, year, exact_match, lang, title_type)
 
 
 @lru_cache(maxsize=128)
@@ -314,7 +436,6 @@ def _search_title_inner(
     year: int | None,
     exact_match: bool,
     lang: str,
-    country_code: str,
     title_type: Optional[TitleFilter],
 ) -> Optional[SearchResult]:
 
@@ -344,7 +465,7 @@ query {
   mainSearch(
     first: 50
     options: {
-      searchTerm: "__SEARCH_TERM__"
+      searchTerm: __SEARCH_TERM__
       isExactMatch: __EXACT_MATCH__
       type: [TITLE, NAME]
       titleSearchOptions: {
@@ -416,24 +537,18 @@ query {
 
     query = (
         query_template
-        .replace("__SEARCH_TERM__", search_term)
         .replace("__EXACT_MATCH__", str(exact_match).lower())
         .replace("__TYPES__", search_options_types)
         .replace("__YEAR_FILTER__", year_filter)
+        .replace("__SEARCH_TERM__", json.dumps(search_term, ensure_ascii=False))
     )
-
-    payload = {"query": query}
-    headers = {
-        "Content-Type": "application/json",
-        "x-imdb-user-country": country_code,
-    }
 
     logger.info("Searching for '%s' using GraphQL API", search_term)
 
     data = request_graphql_url(
-        headers=headers,
+        headers=_graphql_headers(lang),
         search_term=search_term,
-        payload=payload,
+        payload={"query": query},
         url=GRAPHQL_URL,
     )
 
@@ -443,6 +558,8 @@ query {
 def get_name(person_id: str, locale: Optional[str] = None) -> Optional[PersonDetail]:
     """Fetch person details from IMDb using the provided IMDb ID.
     Preserve the 'nm' prefix or not, it will be stripped in the function.
+    Returns None when IMDb has no person with this ID. Each role holds up to 250
+    credits; use get_filmography for the complete list.
     """
     person_id, lang = normalize_imdb_id(person_id, locale)
     return _get_name_inner(person_id, lang)
@@ -450,51 +567,108 @@ def get_name(person_id: str, locale: Optional[str] = None) -> Optional[PersonDet
 
 @lru_cache(maxsize=128)
 def _get_name_inner(person_id: str, lang: str) -> Optional[PersonDetail]:
-    url = f"https://www.imdb.com{f'/{lang}' if lang else ''}/name/nm{person_id}/"
-    t0 = time()
     logger.info("Fetching person %s", person_id)
-    raw_json = request_json_url(url)
-    t1 = time()
-    logger.debug("Fetched person %s in %.2f seconds", person_id, t1 - t0)
-    t0 = time()
-    person = parse_json_person_detail(raw_json)
-    t1 = time()
-    logger.debug("Parsed person %s in %.2f seconds", person_id, t1 - t0)
+    person = _api_or_page(
+        f"nm{person_id}",
+        lambda: parse_graphql_person(
+            _query_entity(queries.NAME_QUERY, f"nm{person_id}", lang)
+        ),
+        lambda: _person_from_page(person_id, lang),
+    )
+    if person is None:
+        logger.warning("No person found for %s", person_id)
     return person
+
+
+def _person_from_page(person_id: str, lang: str) -> PersonDetail:
+    return parse_json_person_detail(
+        _page_json(f"/name/nm{person_id}/", lang, "aboveTheFold")
+    )
 
 
 def get_season_episodes(
     imdb_id: str, season=1, locale: Optional[str] = None
 ) -> SeasonEpisodesList:
-    """Fetch episodes for a movie or series using the provided IMDb ID."""
+    """Fetch the episodes of one season. ``season`` is a number, or any value from
+    ``info_series.display_seasons``, such as "unknown" for unnumbered episodes.
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
+    if not isinstance(season, str) or season.isdigit():
+        season = int(season)
     return _get_season_episodes_inner(imdb_id, season, lang)
 
 
 @lru_cache(maxsize=128)
 def _get_season_episodes_inner(
-    imdb_id: str, season: int, lang: str
+    imdb_id: str, season: Union[int, str], lang: str
 ) -> SeasonEpisodesList:
-    url = f"https://www.imdb.com{f'/{lang}' if lang else ''}/title/tt{imdb_id}/episodes/?season={season}"
-    logger.info("Fetching episodes for movie %s", imdb_id)
-    raw_json = request_json_url(url)
-    episodes = parse_json_season_episodes(raw_json)
-    logger.debug("Fetched %d episodes for movie %s", len(episodes.episodes), imdb_id)
+    logger.info("Fetching season %s of series %s", season, imdb_id)
+    episodes = _api_or_page(
+        f"tt{imdb_id}",
+        lambda: _season_from_api(imdb_id, season, lang),
+        lambda: _season_from_page(imdb_id, season, lang),
+    )
+    logger.debug("Fetched %d episodes for series %s", len(episodes.episodes), imdb_id)
     return episodes
 
 
-def get_all_episodes(imdb_id: str, locale: Optional[str] = None):
+def _season_from_api(
+    imdb_id: str, season: Union[int, str], lang: str
+) -> SeasonEpisodesList:
+    title, _, nodes = _query_pages(
+        queries.SEASON_QUERY,
+        f"tt{imdb_id}",
+        lang,
+        ("episodes", "episodes"),
+        season=str(season),
+    )
+    return parse_graphql_season(title, season, nodes)
+
+
+def _season_from_page(
+    imdb_id: str, season: Union[int, str], lang: str
+) -> SeasonEpisodesList:
+    path = f"/title/tt{imdb_id}/episodes/?season={quote(str(season))}"
+    return parse_json_season_episodes(_page_json(path, lang, "contentData"))
+
+
+def get_all_episodes(
+    imdb_id: str, locale: Optional[str] = None
+) -> List[BulkedEpisode]:
+    """Fetch every episode of a series, oldest first."""
     series_id, lang = normalize_imdb_id(imdb_id, locale)
     return _get_all_episodes_inner(series_id, lang)
 
 
 @lru_cache(maxsize=128)
-def _get_all_episodes_inner(series_id: str, lang: str):
-    url = f"https://www.imdb.com{f'/{lang}' if lang else ''}/search/title/?count=250&series=tt{series_id}&sort=release_date,asc"
+def _get_all_episodes_inner(series_id: str, lang: str) -> List[BulkedEpisode]:
     logger.info("Fetching bulk episodes for series %s", series_id)
-    raw_json = request_json_url(url)
-    episodes = parse_json_bulked_episodes(raw_json)
+    episodes = _api_or_page(
+        f"tt{series_id}",
+        lambda: parse_graphql_episodes(
+            _query_pages(
+                queries.ALL_EPISODES_QUERY,
+                f"tt{series_id}",
+                lang,
+                ("episodes", "episodes"),
+            )[2]
+        ),
+        lambda: _all_episodes_from_page(series_id, lang),
+    )
     logger.debug("Fetched %d episodes for series %s", len(episodes), series_id)
+    return episodes
+
+
+def _all_episodes_from_page(series_id: str, lang: str) -> List[BulkedEpisode]:
+    path = (
+        f"/search/title/?count={PAGE_SIZE}&series=tt{series_id}&sort=release_date,asc"
+    )
+    episodes = parse_json_bulked_episodes(_page_json(path, lang, "searchResults"))
+    if len(episodes) >= PAGE_SIZE:
+        raise ParseError(
+            f"The web page holds only the first {PAGE_SIZE} episodes",
+            url=_page_url(path, lang),
+        )
     return episodes
 
 
@@ -521,7 +695,7 @@ def get_akas(imdb_id: str, locale: Optional[str] = None) -> Union[AkasData, list
     return akas
 
 
-def get_all_interests(imdb_id: str, locale: Optional[str] = None):
+def get_all_interests(imdb_id: str, locale: Optional[str] = None) -> List[str]:
     """
         Fetch all 'interests' for a title using the provided IMDb ID.
 
@@ -538,40 +712,88 @@ def get_all_interests(imdb_id: str, locale: Optional[str] = None):
     if not raw_json:
         logger.warning("No interests found for title %s", imdb_id)
         return []
-    interests = []
-    interests_edges = raw_json.get("interests", {}).get("edges", [])
-    for edge in interests_edges:
-        node = edge.get("node", {})
-        primary_text = node.get("primaryText", {}).get("text", "")
-        if primary_text:
-            interests.append(primary_text)
+    interests = parse_json_interests(raw_json)
     logger.debug("Fetched %d interests for title %s", len(interests), imdb_id)
     return interests
 
 
-def get_trivia(imdb_id: str, locale: Optional[str] = None) -> List[Dict]:
+@lru_cache(maxsize=128)
+def _get_connection(
+    query: str,
+    connection: str,
+    imdb_id: str,
+    lang: str,
+    limit: Optional[int],
+    page_size: int = PAGE_SIZE,
+) -> Tuple[int, List[dict]]:
+    logger.info("Fetching %s for %s", connection, imdb_id)
+    _, page, nodes = _query_pages(
+        query, imdb_id, lang, (connection,), limit, page_size
+    )
+    logger.debug("Fetched %d %s for %s", len(nodes), connection, imdb_id)
+    return page.get("total") or 0, nodes
+
+
+def get_trivia(
+    imdb_id: str, locale: Optional[str] = None, limit: Optional[int] = 50
+) -> List[Dict]:
+    """Fetch trivia for a title. Pass ``limit=None`` for all of it."""
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    raw_json = _get_extended_title_info(imdb_id, lang)
-    if not raw_json:
-        logger.warning("No trivia found for title %s", imdb_id)
-        return []
-    trivia_list = parse_json_trivia(raw_json)
-    logger.debug("Fetched %d trivia items for title %s", len(trivia_list), imdb_id)
-    return trivia_list
+    _, nodes = _get_connection(
+        queries.TRIVIA_QUERY, "trivia", f"tt{imdb_id}", lang, limit
+    )
+    return parse_trivia(nodes)
 
 
-def get_reviews(imdb_id: str, locale: Optional[str] = None) -> List[Dict]:
+def get_reviews(
+    imdb_id: str, locale: Optional[str] = None, limit: Optional[int] = 50
+) -> List[Dict]:
+    """Fetch user reviews for a title. Pass ``limit=None`` for all of them;
+    IMDb returns 50 per request, so popular titles need many requests.
+    """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    raw_json = _get_extended_title_info(imdb_id, lang)
-    if not raw_json:
-        logger.warning("No reviews found for title %s", imdb_id)
-        return []
-    reviews_list = parse_json_reviews(raw_json)
-    logger.debug("Fetched %d reviews for title %s", len(reviews_list), imdb_id)
-    return reviews_list
+    _, nodes = _get_connection(
+        queries.REVIEWS_QUERY,
+        "reviews",
+        f"tt{imdb_id}",
+        lang,
+        limit,
+        REVIEWS_PAGE_SIZE,
+    )
+    return parse_reviews(nodes)
 
 
-def get_parental_guide(imdb_id: str, locale: Optional[str] = None) -> Dict:
+def get_quotes(
+    imdb_id: str, locale: Optional[str] = None, limit: Optional[int] = None
+) -> List[Quote]:
+    """Fetch the quotes of a title, all of them unless ``limit`` is set."""
+    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
+    _, nodes = _get_connection(
+        queries.QUOTES_QUERY, "quotes", f"tt{imdb_id}", lang, limit
+    )
+    return parse_quotes(nodes)
+
+
+def get_awards(imdb_id: str, locale: Optional[str] = None) -> List[Award]:
+    """Fetch every award win and nomination of a title, or of a person when given
+    an 'nm' ID or a link to a person's page.
+    """
+    prefix = re.search(r"(tt|nm)\d", str(imdb_id), re.IGNORECASE)
+    is_person = prefix is not None and prefix.group(1).lower() == "nm"
+    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
+    _, nodes = _get_connection(
+        queries.NAME_AWARDS_QUERY if is_person else queries.TITLE_AWARDS_QUERY,
+        "awardNominations",
+        f"{'nm' if is_person else 'tt'}{imdb_id}",
+        lang,
+        None,
+    )
+    return parse_awards(nodes)
+
+
+def get_parental_guide(
+    imdb_id: str, locale: Optional[str] = None
+) -> Union[ParentalGuideList, Dict, None]:
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
     raw_json = _get_extended_title_info(imdb_id, lang)
     if not raw_json:
@@ -582,284 +804,66 @@ def get_parental_guide(imdb_id: str, locale: Optional[str] = None) -> Dict:
     return parental_guide
 
 
-def get_media_gallery(imdb_id: str, locale: Optional[str] = None) -> TitleMediaGallery:
-    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    raw_json = _get_extended_title_info(imdb_id, lang)
-    if not raw_json:
-        logger.warning("No media gallery found for title %s", imdb_id)
-        return TitleMediaGallery()
-    gallery = parse_json_title_media(raw_json)
-    logger.debug("Fetched %d media items for title %s", len(gallery.items), imdb_id)
-    return gallery
-
-
-def get_filmography(imdb_id, locale: Optional[str] = None) -> dict:
-    """
-    Fetch full filmography for a person using the provided IMDb ID.
+def get_media_gallery(
+    imdb_id: str, locale: Optional[str] = None, limit: Optional[int] = 50
+) -> TitleMediaGallery:
+    """Fetch images of a title. ``total`` is the number IMDb has; pass
+    ``limit=None`` to fetch all of them.
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    raw_json = _get_extended_name_info(imdb_id, lang)
-    if not raw_json:
-        logger.warning("No full_credit found for name %s", imdb_id)
+    total, nodes = _get_connection(
+        queries.IMAGES_QUERY, "images", f"tt{imdb_id}", lang, limit
+    )
+    return parse_title_media(total, nodes)
+
+
+def get_filmography(
+    imdb_id,
+    locale: Optional[str] = None,
+    roles: Optional[Iterable[Union[CreditRole, str]]] = None,
+) -> Dict[str, List[MovieBriefInfo]]:
+    """
+    Fetch the full filmography for a person using the provided IMDb ID, grouped
+    by role. Appearances as themselves, archive footage, thanks, production
+    department and miscellaneous crew are included only when asked for, e.g.
+    ``roles=["self"]`` or ``roles=CreditRole`` for everything.
+    """
+    imdb_id, lang = normalize_imdb_id(imdb_id, locale)
+    if isinstance(roles, str):
+        roles = (roles,)
+    selected = DEFAULT_ROLES if roles is None else map(CreditRole, roles)
+    names = tuple(role.value for role in selected)
+    if not names:
         return {}
-    full_credits_list = parse_json_filmography(raw_json)
-    logger.debug("Fetched full_credits for name %s", imdb_id)
-    return full_credits_list
+    return parse_filmography(_get_credits(imdb_id, lang, names))
 
 
 @lru_cache(maxsize=128)
-def _get_extended_title_info(imdb_id, locale=None) -> dict:
-    """
-    Fetch extended info using IMDb's GraphQL API:
-    including akas, trivia, reviews, interests, and parental guide.
-    """
-    imdbId = "tt" + imdb_id
-    country = _get_country_code_from_lang_locale(locale)
-    url = GRAPHQL_URL
-    headers = {
-        "Content-Type": "application/json",
-        "x-imdb-user-country": country,
-    }
-    query = (
-        """
-        query {
-          title(id: "%s") {
-            id
-            titleText {
-              text
-            }
-            originalTitle: originalTitleText {
-              text
-            }
-            interests(first: 20) {
-              edges {
-                node {
-                  primaryText {
-                    text
-                  }
-                }
-              }
-            }
-            akas(first: 200) {
-              edges {
-                node {
-                  country {
-                    name: text
-                    code: id
-                  }
-                  language {
-                    name: text
-                    code: id
-                  }
-                  title: text
-                }
-              }
-            }
-            trivia(first: 50) {
-              edges {
-                node {
-                  id
-                  displayableArticle {
-                    body {
-                      plaidHtml
-                    }
-                  }
-                  interestScore {
-                    usersVoted
-                    usersInterested
-                  }
-                }
-              }
-            }
-            reviews(first: 50) {
-              edges {
-                node {
-                  id
-                  spoiler
-                  author {
-                    nickName
-                  }
-                  summary {
-                    originalText
-                  }
-                  text {
-                    originalText {
-                      plaidHtml
-                    }
-                  }
-                  authorRating
-                  submissionDate
-                  helpfulness {
-                    upVotes
-                    downVotes
-                  }
-                  __typename
-                }
-              }
-            }
-             parentsGuide {
-                  categories {
-                    category {
-                      id
-                      text
-                    }
-                    guideItems(first: 10) {
-                      edges {
-                        node {
-                          isSpoiler
-                          text {
-                            plaidHtml
-                          }
-                        }
-                      }
-                    }
-                    severity{id,votedFor}
-                    severityBreakdown {
-                      votedFor
-                      voteType
-                    }
-                  }
-                }
-             images(first: 5) {
-               total
-               edges {
-                 node {
-                   id
-                   url
-                   height
-                   width
-                   caption {
-                     plainText
-                   }
-                   type
-                 }
-               }
-             }
-          }
-        }
-        """
-        % imdbId
-    )
-    payload = {"query": query}
+def _get_credits(imdb_id: str, lang: str, roles: Tuple[str, ...]) -> List[dict]:
+    logger.info("Fetching filmography for person %s", imdb_id)
+    nodes = _query_pages(
+        queries.FILMOGRAPHY_QUERY, f"nm{imdb_id}", lang, ("credits",), roles=roles
+    )[2]
+    logger.debug("Fetched %d credits for person %s", len(nodes), imdb_id)
+    return nodes
+
+
+@lru_cache(maxsize=128)
+def _get_extended_title_info(imdb_id: str, lang: str) -> dict:
     logger.info("Fetching title %s from GraphQL API", imdb_id)
-    data = request_graphql_url(headers, imdbId, payload, url)
-    raw_json = data.get("data", {}).get("title", {})
-    return raw_json
+    return _query_entity(queries.TITLE_EXTRAS_QUERY, f"tt{imdb_id}", lang)
 
 
-def _get_extended_name_info(person_id, locale=None) -> dict:
-    """
-    Fetch extended person info using IMDb's GraphQL API.
-    """
-    person_id = "nm" + person_id
-    country = _get_country_code_from_lang_locale(locale)
-
-    query = (
-        """
-            query {
-              name(id: "%s") {
-                nameText {
-                  text
-                }
-
-                credits(first: 250
-                filter: {
-            categories: [
-              "production_designer"
-              "casting_department"
-              "director"
-              "composer"
-              "casting_director"
-              "executive"
-              "art_director"
-              "actress"
-              "costume_designer"
-              "writer"
-              "camera_department"
-              "art_department"
-              "publicist"
-              "cinematographer"
-              "location_management"
-              "soundtrack"
-              "sound_department"
-              "talent_agent"
-              "set_decorator"
-              "animation_department"
-              "make_up_department"
-              "costume_department"
-              "script_department"
-              "producer"
-              "stunts"
-              "editor"
-              "stunt_coordinator"
-              "special_effects"
-              "assistant_director"
-              "editorial_department"
-              "music_department"
-              "transportation_department"
-              "actor"
-              "visual_effects"
-              "production_manager"
-              "production_designer"
-              "casting_department"
-              "director"
-              "composer"
-              "archive_sound"
-              "casting_director"
-              "art_director"
-            ]
-          }
-                )
-
-                {
-                  edges {
-                    node {
-                      category {
-                        id
-                      }
-
-                      title {
-                        id
-                        ratingsSummary{aggregateRating}
-                        primaryImage {
-                          url
-                        }
-                        #certificate {rating}
-                        originalTitleText {
-                          text
-                        }
-                        titleText {
-                          text
-                        }
-                        titleType {
-                          #text
-                          id
-                        }
-                        releaseYear {
-                          year
-                        }
-                      }
-                    }
-                  }
-
-                  pageInfo {
-                    endCursor
-                    hasNextPage
-                  }
-                }
-              }
-            }
-
-        """
-        % person_id
-    )
-    url = GRAPHQL_URL
-    headers = {
-        "Content-Type": "application/json",
-        "x-imdb-user-country": country,
-    }
-    payload = {"query": query}
-    logger.info("Fetching person %s from GraphQL API", person_id)
-    data = request_graphql_url(headers, person_id, payload, url)
-    raw_json = data.get("data", {}).get("name", {})
-    return raw_json
+def clear_all_caches() -> None:
+    """Forget every cached result, so the next calls ask IMDb again."""
+    for cached in (
+        _get_movie_inner,
+        _search_title_inner,
+        _get_name_inner,
+        _get_season_episodes_inner,
+        _get_all_episodes_inner,
+        _get_connection,
+        _get_credits,
+        _get_extended_title_info,
+    ):
+        cached.cache_clear()

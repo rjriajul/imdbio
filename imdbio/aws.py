@@ -6,13 +6,13 @@ import random
 import time
 import hashlib
 import itertools
+import zlib
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from curl_cffi import requests, CurlMime
 
-# ====== CONSTANTS ======
-ALPHABET = "0123456789abcdef"
-IEEE_POLYNOMIAL = 0xEDB88320
+IMPERSONATE = "chrome152_macos"
 
+# ====== CONSTANTS ======
 KEY = bytes.fromhex(
     "6f71a512b1e035eaab53d8be73120d3fb68a0ca346b9560aab3e5cdf753d5e98"
 )
@@ -110,97 +110,46 @@ def get_fp(user_agent) -> dict:
     return fingerprint
 
 
-def build_crc_table(ieee_polynomial: int = IEEE_POLYNOMIAL) -> list:
-    crc_table = []
-    for i in range(256):
-        v = i
-        for _ in range(8):
-            if v & 1:
-                v = (v >> 1) ^ ieee_polynomial
-            else:
-                v >>= 1
-        crc_table.append(v)
-    return crc_table
-
-
-def calculate_crc(data: str, crc_table: list) -> int:
-    v51 = 0 ^ 0xFFFFFFFF
-    for char in data:
-        charcode = ord(char)
-        v50 = 255 & (v51 ^ charcode)
-        v51 = (v51 & 0xFFFFFFFF) >> 8 ^ crc_table[v50]
-    result = 0xFFFFFFFF ^ v51
-    if result >= 0x80000000:
-        result -= 0x100000000
-    return result
-
-
-def encode_number(encoded_payload: int) -> str:
-    encoded_payload = encoded_payload & 0xFFFFFFFF
-    return (
-        ALPHABET[(encoded_payload >> 28) & 15]
-        + ALPHABET[(encoded_payload >> 24) & 15]
-        + ALPHABET[(encoded_payload >> 20) & 15]
-        + ALPHABET[(encoded_payload >> 16) & 15]
-        + ALPHABET[(encoded_payload >> 12) & 15]
-        + ALPHABET[(encoded_payload >> 8) & 15]
-        + ALPHABET[(encoded_payload >> 4) & 15]
-        + ALPHABET[encoded_payload & 15]
-    ).upper()
-
-
 def encode_fp(user_agent) -> tuple:
     """Returns: ("<CHECKSUM>#<json-string>", "<CHECKSUM>") """
-    fp = get_fp(user_agent=user_agent)
-    crc_table = build_crc_table()
-    payload_str = json.dumps(fp, separators=(",", ":"))
-    crc_result = calculate_crc(payload_str, crc_table)
-    checksum = encode_number(crc_result)
+    payload_str = json.dumps(get_fp(user_agent=user_agent), separators=(",", ":"))
+    checksum = f"{zlib.crc32(payload_str.encode('ascii')):08X}"
     return f"{checksum}#{payload_str}", checksum
 
 
 def build_everything(user_agent) -> dict:
     encoded, checksum = encode_fp(user_agent)
-    encoded_str = encoded.decode("utf-8", errors="strict") if isinstance(encoded, bytes) else encoded
     return {
         "checksum": checksum,
-        "encoded": encoded_str,
-        "encrypted": encrypt_payload(encoded_str),
+        "encrypted": encrypt_payload(encoded),
     }
 
 
 # ====== PROOF OF WORK ======
-def _check_bits(difficulty: int, hex_hash: str) -> bool:
-    """Check that top `difficulty` bits of hex_hash are zero."""
-    return int(hex_hash, 16) >> (len(hex_hash) * 4 - difficulty) == 0
-
-
-def sha256_hashcash(input_string: str) -> str:
-    data = input_string.encode("utf-8")
-    hash_bytes = hashlib.sha256(data).digest()
-    parts = []
-    for i in range(0, len(hash_bytes), 4):
-        uint32 = int.from_bytes(hash_bytes[i:i + 4], byteorder="big")
-        parts.append(f"{uint32:08x}")
-    return "".join(parts)
+def _check_bits(difficulty: int, digest: bytes) -> bool:
+    """Check that top `difficulty` bits of digest are zero."""
+    return int.from_bytes(digest, "big") >> (len(digest) * 8 - difficulty) == 0
 
 
 def compute_pow(challenge_input: str, checksum: str, difficulty: int) -> str:
     """SHA-256 proof of work."""
-    base = challenge_input + checksum
+    prefix = hashlib.sha256((challenge_input + checksum).encode("utf-8"))
     for nonce in itertools.count(0):
-        hash_hex = sha256_hashcash(base + str(nonce))
-        if _check_bits(difficulty, hash_hex):
+        attempt = prefix.copy()
+        attempt.update(b"%d" % nonce)
+        if _check_bits(difficulty, attempt.digest()):
             return str(nonce)
 
 
 def compute_scrypt(challenge_input: str, checksum: str, difficulty: int) -> str:
     """scrypt proof of work."""
     salt = checksum.encode("utf-8")
+    prefix = (challenge_input + checksum).encode("utf-8")
     for nonce in itertools.count(0):
-        password = (challenge_input + checksum + str(nonce)).encode("utf-8")
-        hash_hex = hashlib.scrypt(password, salt=salt, n=128, r=8, p=1, dklen=16).hex()
-        if _check_bits(difficulty, hash_hex):
+        digest = hashlib.scrypt(
+            prefix + b"%d" % nonce, salt=salt, n=128, r=8, p=1, dklen=16
+        )
+        if _check_bits(difficulty, digest):
             return str(nonce)
 
 
@@ -231,11 +180,11 @@ class AwsSolver:
         self.headers = {
             "connection": "keep-alive",
             "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            "accept-language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7,fr;q=0.6",
+            "accept-language": "en-US,en;q=0.9",
             "cache-control": "no-cache",
             "pragma": "no-cache",
             "priority": "u=0, i",
-            "sec-ch-ua": '"Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144"',
+            "sec-ch-ua": '"Chromium";v="152", "Not?A_Brand";v="24", "Google Chrome";v="152"',
             "sec-ch-ua-mobile": "?0",
             "sec-ch-ua-platform": '"macOS"',
             "sec-fetch-dest": "document",
@@ -259,6 +208,7 @@ class AwsSolver:
         response = requests.get(
             f"https://{host_url}/inputs?client=browser",
             headers=self.headers,
+            impersonate=IMPERSONATE,
             proxies=self.proxies,
             timeout=10,
         )
@@ -363,6 +313,7 @@ class AwsSolver:
                 f"https://{host_url}/mp_verify",
                 headers=self.headers,
                 multipart=mp,
+                impersonate=IMPERSONATE,
                 proxies=self.proxies,
                 timeout=30,
             )
@@ -373,6 +324,7 @@ class AwsSolver:
                 f"https://{host_url}/verify",
                 headers=self.headers,
                 json=clean,
+                impersonate=IMPERSONATE,
                 proxies=self.proxies,
                 timeout=30,
             )

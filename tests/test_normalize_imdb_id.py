@@ -1,4 +1,18 @@
+import pytest
+
 from imdbio import services
+
+
+@pytest.mark.parametrize(
+    "link, expected",
+    [
+        ("https://www.imdb.com/title/tt0133093/?ref_=fn_al_tt_1", "0133093"),
+        ("https://www.imdb.com/title/tt0903747/episodes/?season=2", "0903747"),
+        ("NM0000206", "0000206"),
+    ],
+)
+def test_normalize_imdb_id_reads_links(link, expected):
+    assert services.normalize_imdb_id(link)[0] == expected
 
 
 def test_normalize_imdb_id_handles_valid_id():

@@ -12,10 +12,11 @@ information from IMDb. It provides structured, typed results without
 requiring any API keys or external services.
 
 - Search movies, TV series, and people by title or name
-- Cast, crew, ratings, box office, and company credits
-- TV series seasons and episode listings
-- User reviews, trivia, parental guide, and awards
+- Full cast and crew, ratings, Top 250 rank, box office, and company credits
+- Every season and episode of a TV series
+- User reviews, trivia, quotes, images, parental guide, and awards
 - Localized results in multiple languages
+- Uses IMDb's API first and falls back to the web page if it fails
 - Proxy support for IP rotation
 - Typed Pydantic models with built-in caching
 

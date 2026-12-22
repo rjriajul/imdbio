@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_LOCALES = ("en", "fr-ca", "fr", "hi", "de", "it", "es", "pt", "es-es")
 LOCALE_TO_COUNTRY_CODE = {
     "en": "EN",
-    "fr-ca": "FR",
+    "fr-ca": "CA",
     "fr": "FR",
     "hi": "IN",
     "de": "DE",
@@ -17,6 +17,17 @@ LOCALE_TO_COUNTRY_CODE = {
     "es": "ES",
     "pt": "PT",
     "es-es": "ES",
+}
+LOCALE_TO_LANGUAGE_TAG = {
+    "en": "en-US",
+    "fr-ca": "fr-CA",
+    "fr": "fr-FR",
+    "hi": "hi-IN",
+    "de": "de-DE",
+    "it": "it-IT",
+    "es": "es-ES",
+    "pt": "pt-BR",
+    "es-es": "es-ES",
 }
 DEFAULT_LOCALE = "en"
 _configured_locale = None
@@ -34,17 +45,17 @@ def set_locale(locale: str):
         _configured_locale = DEFAULT_LOCALE
         return
 
-    l = locale.strip()
-    if l not in SUPPORTED_LOCALES:
+    lcl = locale.strip()
+    if lcl not in SUPPORTED_LOCALES:
         logger.warning(
             "Locale '%s' is not supported. Falling back to default '%s'.",
-            l,
+            lcl,
             DEFAULT_LOCALE,
         )
         _configured_locale = DEFAULT_LOCALE
         return
 
-    _configured_locale = l
+    _configured_locale = lcl
 
 
 def _normalize_locale(lcl: str):
@@ -55,9 +66,7 @@ def _normalize_locale(lcl: str):
 
 
 def get_locale():
-    lcl = _configured_locale or DEFAULT_LOCALE
-    lcl = _normalize_locale(lcl)
-    return "" if lcl == DEFAULT_LOCALE else lcl
+    return _retrieve_url_lang()
 
 
 def _retrieve_url_lang(locale=None):
@@ -70,3 +79,8 @@ def _get_country_code_from_lang_locale(locale=None):
     lcl = locale if locale is not None else (_configured_locale or DEFAULT_LOCALE)
     lcl = _normalize_locale(lcl)
     return LOCALE_TO_COUNTRY_CODE.get(lcl, LOCALE_TO_COUNTRY_CODE[DEFAULT_LOCALE])
+
+
+def _get_language_tag(locale=None):
+    lcl = locale if locale is not None else (_configured_locale or DEFAULT_LOCALE)
+    return LOCALE_TO_LANGUAGE_TAG[_normalize_locale(lcl)]

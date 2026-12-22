@@ -3,6 +3,7 @@
 # Modifications Copyright (c) 2025 Riajul
 
 import logging
+from importlib.metadata import PackageNotFoundError, version
 
 from .services import (
     get_movie,
@@ -18,6 +19,9 @@ from .services import (
     get_filmography,
     get_all_interests,
     get_media_gallery,
+    get_awards,
+    get_quotes,
+    clear_all_caches,
     TitleType,
 )
 from .proxy import (
@@ -25,6 +29,9 @@ from .proxy import (
     get_proxy,
 )
 from .models import (
+    Award,
+    CreditRole,
+    Quote,
     TitleMediaGallery,
     TitleMediaItem,
 )
@@ -36,7 +43,13 @@ from .exceptions import (
     ParseError,
 )
 
+try:
+    __version__ = version("imdbio")
+except PackageNotFoundError:
+    __version__ = "unknown"
+
 __all__ = [
+    "__version__",
     "get_movie",
     "search_title",
     "get_name",
@@ -50,6 +63,12 @@ __all__ = [
     "get_filmography",
     "get_all_interests",
     "get_media_gallery",
+    "get_awards",
+    "get_quotes",
+    "clear_all_caches",
+    "Award",
+    "CreditRole",
+    "Quote",
     "TitleMediaGallery",
     "TitleMediaItem",
     "TitleType",

@@ -12,18 +12,6 @@ def load_sample_text(filename: str) -> str:
         return f.read()
 
 
-def mock_get_factory(filename: str):
-    json_text = load_sample_text(filename)
-    html = f'<html><script id="__NEXT_DATA__">{json_text}</script></html>'.encode(
-        "utf-8"
-    )
-
-    def mock_get(*args, **kwargs):
-        return SimpleNamespace(status_code=200, content=html)
-
-    return mock_get
-
-
 def mock_post_factory(filename: str):
     json_text = load_sample_text(filename)
 
@@ -34,15 +22,6 @@ def mock_post_factory(filename: str):
         )
 
     return mock_post
-
-
-def test_get_movie(monkeypatch):
-    monkeypatch.setattr(
-        services, "_http_get", mock_get_factory("sample_resource.json")
-    )
-    movie = services.get_movie("tt0133093")
-    assert movie.title == "The Matrix"
-    assert movie.duration == 136
 
 
 def test_search_title(monkeypatch):
@@ -70,13 +49,6 @@ def test_search_title_includes_rating(monkeypatch):
     assert result.titles[0].rating == 8.7
     assert result.titles[1].rating == 7.2
     assert result.titles[2].rating == 5.6
-
-
-def test_get_name(monkeypatch):
-    monkeypatch.setattr(services, "_http_get", mock_get_factory("sample_person.json"))
-    person = services.get_name("nm0000126")
-    assert person.name == "Kevin Costner"
-    assert "Balla coi lupi" in person.knownfor
 
 
 # ── Exception hierarchy tests ────────────────────────────────────────────────
@@ -107,8 +79,7 @@ def test_http_error_raised_on_non_200(monkeypatch):
         services, "_http_get", _make_get_stub(404, text="not found")
     )
     with pytest.raises(HTTPError) as exc_info:
-        services._get_movie_inner.cache_clear()
-        services.get_movie("tt9999999")
+        services._movie_from_page("9999999", "")
     err = exc_info.value
     assert err.status_code == 404
     assert "tt9999999" in err.url
@@ -120,8 +91,7 @@ def test_waf_error_raised_on_202(monkeypatch):
         services, "_http_get", _make_get_stub(202, text="waf challenge")
     )
     with pytest.raises(WAFError) as exc_info:
-        services._get_movie_inner.cache_clear()
-        services.get_movie("tt9999998")
+        services._movie_from_page("9999998", "")
     err = exc_info.value
     assert err.status_code == 202
     assert "tt9999998" in err.url
@@ -145,11 +115,113 @@ def test_parse_error_raised_when_no_next_data(monkeypatch):
         _make_get_stub(200, content=b"<html><body>nothing here</body></html>"),
     )
     with pytest.raises(ParseError) as exc_info:
-        services._get_movie_inner.cache_clear()
-        services.get_movie("tt9999997")
+        services._movie_from_page("9999997", "")
     err = exc_info.value
     assert "tt9999997" in err.url
     assert isinstance(err, ImdbioError)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"<!-- c -->", b'<script id="__NEXT_DATA__">{"props": "cut o</script>'],
+)
+def test_parse_error_raised_on_unusable_page(monkeypatch, content):
+    monkeypatch.setattr(services, "_http_get", _make_get_stub(200, content=content))
+    with pytest.raises(ParseError):
+        services.request_json_url("https://www.imdb.com/title/tt1/reference")
+
+
+def test_impersonate_profile_exists_in_installed_curl_cffi():
+    from curl_cffi import Curl
+
+    curl = Curl()
+    try:
+        assert curl.impersonate(services.IMPERSONATE) == 0
+    finally:
+        curl.close()
+
+
+@pytest.mark.parametrize(
+    "term", ['say "hello"', "back\\slash", "two\nlines", "__TYPES__", "Amélie"]
+)
+def test_search_term_is_sent_as_one_escaped_string(monkeypatch, term):
+    sent = {}
+
+    def stub_post(url, headers=None, json=None, proxies=None):
+        sent.update(json)
+        return SimpleNamespace(status_code=200, json=lambda: {"data": None})
+
+    monkeypatch.setattr(services.niquests, "post", stub_post, raising=False)
+    result = services.search_title(term, title_type=services.TitleType.Movies)
+
+    literal = sent["query"].split("searchTerm: ")[1].split("\n")[0]
+    assert json.loads(literal) == term
+    assert "type: [MOVIE]" in sent["query"]
+    assert result.titles == [] and result.names == []
+
+
+def test_search_accepts_a_list_of_types(monkeypatch):
+    sent = {}
+
+    def stub_post(url, headers=None, json=None, proxies=None):
+        sent.update(json)
+        return SimpleNamespace(status_code=200, json=lambda: {"data": None})
+
+    monkeypatch.setattr(services.niquests, "post", stub_post)
+    types = [services.TitleType.Movies, services.TitleType.Series]
+    services.search_title("x", title_type=types)
+    assert "type: [MOVIE,TV]" in sent["query"]
+    with pytest.raises(ValueError):
+        services.search_title("x", title_type="MOVIE")
+
+
+def test_graphql_request_sends_client_headers(monkeypatch):
+    sent = {}
+
+    def stub_post(url, headers=None, json=None, proxies=None):
+        sent.update(headers)
+        return SimpleNamespace(status_code=200, json=lambda: {"data": {}})
+
+    monkeypatch.setattr(services.niquests, "post", stub_post, raising=False)
+    services.request_graphql_url(
+        {"x-imdb-user-country": "IT"}, "tt1", {"query": "{}"}, services.GRAPHQL_URL
+    )
+    assert sent["x-imdb-client-name"] == "imdb-web-next"
+    assert sent["Referer"] == "https://www.imdb.com/"
+    assert sent["x-imdb-user-country"] == "IT"
+
+
+def test_get_filmography_reads_all_pages_once(monkeypatch):
+    cursors = []
+    node = {
+        "category": {"id": "actor"},
+        "title": {
+            "id": "tt1",
+            "titleText": {"text": "Local"},
+            "originalTitleText": {"text": "Original"},
+            "primaryImage": None,
+            "releaseYear": None,
+            "titleType": None,
+            "ratingsSummary": None,
+        },
+    }
+
+    def stub_post(url, headers=None, json=None, proxies=None):
+        cursors.append(json["variables"]["after"])
+        page_info = {"hasNextPage": len(cursors) == 1, "endCursor": "abc="}
+        credits = {"edges": [{"node": node}], "pageInfo": page_info}
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"data": {"name": {"credits": credits}}}
+        )
+
+    monkeypatch.setattr(services.niquests, "post", stub_post, raising=False)
+    first = services.get_filmography("nm7777777")
+    services.get_filmography("nm7777777")
+
+    assert cursors == [None, "abc="]
+    assert len(first["actor"]) == 2
+    film = first["actor"][0]
+    assert (film.title, film.title_localized) == ("Original", "Local")
 
 
 def test_graphql_error_raised_on_non_200_post(monkeypatch):

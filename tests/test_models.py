@@ -49,7 +49,7 @@ def test_movieinfo_from_movie_search():
         "ratingsSummary": {"aggregateRating": 8.7},
         "runtime": {"seconds": 8160},
     }
-    info = MovieBriefInfo.from_movie_search(data)
+    info = MovieBriefInfo.from_title(data)
     assert info.title == "The Matrix"
     assert info.imdb_id == "0133093"
     assert info.url == "https://www.imdb.com/title/tt0133093/"

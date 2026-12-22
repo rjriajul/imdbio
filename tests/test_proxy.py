@@ -72,6 +72,20 @@ def test_set_proxy_rejects_invalid(bad):
         proxy.set_proxy(bad)
 
 
+@pytest.mark.parametrize("bad", ["http://user:s3cret@host", "http://user:s3cret"])
+def test_proxy_password_is_not_in_error(bad):
+    with pytest.raises(ValueError) as exc_info:
+        proxy.set_proxy(bad)
+    assert "s3cret" not in str(exc_info.value)
+
+
+def test_proxy_password_is_not_logged(caplog):
+    with caplog.at_level("DEBUG", logger="imdbio.proxy"):
+        proxy.set_proxy("http://user:s3cret@host:8080")
+    assert "host:8080" in caplog.text
+    assert "s3cret" not in caplog.text
+
+
 def test_invalid_proxy_does_not_mutate_state():
     proxy.set_proxy("http://good:8080")
     with pytest.raises(ValueError):
@@ -131,6 +145,15 @@ def test_request_graphql_forwards_proxy(monkeypatch):
         "http": "socks5://host:1080",
         "https": "socks5://host:1080",
     }
+
+
+@pytest.mark.parametrize(
+    "url", ["http://bob:s3cretPW℀@h.com:8080", "http://bob:12345#s3cretPW@h.com:8080"]
+)
+def test_unusable_password_is_rejected_without_showing_it(url):
+    with pytest.raises(ValueError) as exc_info:
+        proxy.set_proxy(url)
+    assert "s3cret" not in str(exc_info.value)
 
 
 # ── proxy is passed to the AWS solver ─────────────────────────────────────────

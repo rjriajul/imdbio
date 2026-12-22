@@ -42,6 +42,14 @@ Getting movie details
     print(movie.languages, movie.countries)
     print(movie.stars, movie.directors)
 
+    # Place in IMDb's rating list (up to 250 means it is in the Top 250)
+    print(movie.top_rank)
+
+    # Cast with characters, and crew by department
+    for actor in movie.categories["cast"][:5]:
+        print(actor.name, actor.characters)
+    print(movie.categories["visual_effects"])
+
     # Series detection
     if movie.is_series():
         print("Series:", movie.info_series)
@@ -50,7 +58,10 @@ Getting movie details
 
     # Company credits
     for company in movie.company_credits.get("production", []):
-        print(f"  {company.name} ({company.country})")
+        print(f"  {company.name} ({', '.join(company.countries or [])})")
+
+``get_movie`` returns ``None`` when IMDb has no title with that ID. Each
+department holds at most 250 people, and each actor at most 250 characters.
 
 Series and episodes
 -------------------
@@ -61,6 +72,9 @@ Series and episodes
 
     # Episodes for a specific season
     eps = get_season_episodes("tt1520211", season=1)
+
+    # Episodes IMDb has no season number for
+    extras = get_season_episodes("tt0436992", season="unknown")
 
     # All episodes ever
     all_eps = get_all_episodes("tt1520211")
